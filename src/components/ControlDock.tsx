@@ -16,10 +16,7 @@ import {
   Film,
   FolderOpen,
   Loader2,
-  Pause,
-  Play,
   RefreshCw,
-  Repeat,
   RotateCcw,
   Sliders,
   Smile,
@@ -57,18 +54,10 @@ interface ControlDockProps {
   activeTab: DockTab;
   onTabChange: (tab: DockTab) => void;
 
-  // Playback & Takes
+  // Takes
   takes: MotionTake[];
   activeTake: MotionTake | null;
   onSelectTake: (id: string) => void;
-  isPlaying: boolean;
-  onTogglePlay: () => void;
-  isLooping: boolean;
-  onToggleLoop: () => void;
-  playbackSpeed: number;
-  onChangeSpeed: (speed: number) => void;
-  currentTime: number;
-  onSeek: (timeSec: number) => void;
 
   // Capture & Webcam / Video
   isWebcamActive: boolean;
@@ -135,14 +124,6 @@ interface ControlDockProps {
   onPurgeAllAssets: () => void;
 }
 
-function formatTimecode(sec: number): string {
-  const safe = Math.max(0, sec);
-  const mins = Math.floor(safe / 60);
-  const secs = Math.floor(safe % 60);
-  const frames = Math.floor((safe % 1) * 30);
-  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}.${String(frames).padStart(2, '0')}`;
-}
-
 export function ControlDock(props: ControlDockProps) {
   const {
     collapsed,
@@ -154,14 +135,6 @@ export function ControlDock(props: ControlDockProps) {
     takes,
     activeTake,
     onSelectTake,
-    isPlaying,
-    onTogglePlay,
-    isLooping,
-    onToggleLoop,
-    playbackSpeed,
-    onChangeSpeed,
-    currentTime,
-    onSeek,
     isWebcamActive,
     isRecording,
     countdown,
@@ -224,7 +197,6 @@ export function ControlDock(props: ControlDockProps) {
   const [copiedTunnel, setCopiedTunnel] = useState(false);
   const [confirmPurge, setConfirmPurge] = useState(false);
 
-  const duration = activeTake?.duration ?? 0;
   const totalBytes = uploadedAssets.reduce((sum, a) => sum + a.sizeBytes, 0);
   const activeTakeAssetId = activeTake?.assetId || null;
 
@@ -298,14 +270,7 @@ export function ControlDock(props: ControlDockProps) {
           : `Standby · ${selectedBrowserTier === 'lite' ? 'Lite' : selectedBrowserTier === 'full' ? 'Full' : 'Heavy'}`;
 
   return (
-    <div
-      className="fixed bottom-3 sm:bottom-4 inset-x-0 mx-auto z-20 transition-transform duration-200 ease-out"
-      style={{
-        width: 'min(780px, 95vw)',
-        paddingBottom: 'env(safe-area-inset-bottom, 0px)',
-        transform: collapsed ? 'translateY(calc(100% - 34px))' : 'translateY(0)',
-      }}
-    >
+    <div className="w-full">
       {/* Hidden File Inputs */}
       <input
         ref={videoInputRef}
@@ -357,7 +322,8 @@ export function ControlDock(props: ControlDockProps) {
       </div>
 
       {/* Unified Studio Dock Panel (Solid dark surface, NO backdrop-filter over WebGL) */}
-      <div className="rounded-xl border border-slate-800 bg-[#0e1117] shadow-2xl overflow-hidden">
+      {!collapsed && (
+      <div className="rounded-t-xl border border-b-0 border-slate-800 bg-[#0e1117] shadow-2xl overflow-hidden">
         {/* Top Row: Workflow Tabs + Compact Camera Angles */}
         <div className="flex flex-wrap items-center justify-between gap-2 sm:gap-3 border-b border-slate-800/90 px-3 sm:px-4 py-2">
           <div className="studio-scroll flex items-center gap-1 rounded-lg bg-[#151a23] p-1 overflow-x-auto max-w-full">
@@ -597,64 +563,6 @@ export function ControlDock(props: ControlDockProps) {
                   </div>
                 </div>
               )}
-
-              {/* Playback Timeline Bar */}
-              <div className="flex flex-wrap sm:flex-nowrap items-center gap-x-2.5 gap-y-2 sm:gap-3 pt-2 border-t border-slate-800/80">
-                <button
-                  type="button"
-                  onClick={onTogglePlay}
-                  disabled={!activeTake || isWebcamActive}
-                  aria-label={isPlaying ? 'Pause' : 'Play'}
-                  className="flex h-8 w-8 items-center justify-center rounded-lg bg-[#19202d] text-slate-100 hover:bg-[#232c3d] disabled:opacity-40 transition-colors shrink-0"
-                >
-                  {isPlaying ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5 ml-0.5" />}
-                </button>
-
-                <span className="font-mono-tabular text-xs text-slate-300 shrink-0">
-                  {formatTimecode(currentTime)}
-                </span>
-
-                <input
-                  type="range"
-                  min={0}
-                  max={Math.max(0.1, duration)}
-                  step={0.01}
-                  value={Math.min(currentTime, duration)}
-                  disabled={!activeTake || isWebcamActive}
-                  onChange={(e) => onSeek(Number(e.target.value))}
-                  aria-label="Timeline scrubber"
-                  className="studio-slider flex-1 min-w-[96px] w-full"
-                />
-
-                <span className="font-mono-tabular text-xs text-slate-500 text-right shrink-0">
-                  {formatTimecode(duration)}
-                </span>
-
-                <div className="flex items-center gap-2 ml-auto sm:ml-0 shrink-0">
-                  <button
-                    type="button"
-                    onClick={onToggleLoop}
-                    aria-label="Toggle loop"
-                    className={`flex h-8 w-8 items-center justify-center rounded-lg transition-colors shrink-0 ${
-                      isLooping ? 'bg-amber-500/15 text-amber-400' : 'text-slate-400 hover:text-slate-200'
-                    }`}
-                  >
-                    <Repeat className="w-3.5 h-3.5" />
-                  </button>
-
-                  <select
-                    aria-label="Playback speed"
-                    value={playbackSpeed}
-                    onChange={(e) => onChangeSpeed(Number(e.target.value))}
-                    className="rounded-lg border border-slate-800 bg-[#151a23] px-2 py-1 text-xs font-mono-tabular text-slate-300 focus:border-amber-500 focus:outline-none"
-                  >
-                    <option value={0.25}>0.25x</option>
-                    <option value={0.5}>0.5x</option>
-                    <option value={1}>1.0x</option>
-                    <option value={1.5}>1.5x</option>
-                  </select>
-                </div>
-              </div>
             </div>
           )}
 
@@ -1596,6 +1504,7 @@ export function ControlDock(props: ControlDockProps) {
           )}
         </div>
       </div>
+      )}
     </div>
   );
 }

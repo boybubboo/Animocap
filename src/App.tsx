@@ -6,6 +6,7 @@ import { CompareBar } from './components/CompareBar';
 import { ControlDock, type DockTab } from './components/ControlDock';
 import { RigControlWings } from './components/RigControlWings';
 import { LocalBridgeMenu } from './components/LocalBridgeMenu';
+import { TimelineTransport } from './components/TimelineTransport';
 import { createPresetActingTakes } from './engine/presetTakes';
 import { detectWebGlCapabilities, probeWebGpuAdapter } from './engine/gpuDetect';
 import {
@@ -1666,7 +1667,14 @@ export default function App() {
         onTogglePreviewRestPose={handleTogglePreviewRestPose}
       />
 
-      {/* Unified Collapsible Bottom Control Dock */}
+      {/* Docked Controls Drawer stacked above the always-visible lean Timeline Controller */}
+      <div
+        className="fixed bottom-3 sm:bottom-4 inset-x-0 mx-auto z-20 flex flex-col"
+        style={{
+          width: 'min(780px, 95vw)',
+          paddingBottom: 'env(safe-area-inset-bottom, 0px)',
+        }}
+      >
       <ControlDock
         collapsed={dockCollapsed}
         onToggleCollapsed={() => setDockCollapsed((c) => !c)}
@@ -1690,21 +1698,6 @@ export default function App() {
           } else {
             setMonitorVisible(false);
           }
-        }}
-        isPlaying={isPlaying}
-        onTogglePlay={() => setIsPlaying((p) => !p)}
-        isLooping={isLooping}
-        onToggleLoop={() => setIsLooping((l) => !l)}
-        playbackSpeed={playbackSpeed}
-        onChangeSpeed={setPlaybackSpeed}
-        currentTime={currentTime}
-        onSeek={(t) => {
-          if (Math.abs(currentTimeRef.current - t) > 0.25) {
-            viewportHandleRef.current?.resetAllFilters();
-          }
-          currentTimeRef.current = t;
-          setCurrentTime(t);
-          setSeekVersion((v) => v + 1);
         }}
         isWebcamActive={isWebcamActive}
         isRecording={isRecording}
@@ -1789,6 +1782,28 @@ export default function App() {
         onDeleteUploadedAsset={handleDeleteUploadedAsset}
         onPurgeAllAssets={handlePurgeAllAssets}
       />
+
+      <TimelineTransport
+        activeTake={activeTake}
+        isWebcamActive={isWebcamActive}
+        isPlaying={isPlaying}
+        onTogglePlay={() => setIsPlaying((p) => !p)}
+        isLooping={isLooping}
+        onToggleLoop={() => setIsLooping((l) => !l)}
+        playbackSpeed={playbackSpeed}
+        onChangeSpeed={setPlaybackSpeed}
+        currentTime={currentTime}
+        onSeek={(t) => {
+          if (Math.abs(currentTimeRef.current - t) > 0.25) {
+            viewportHandleRef.current?.resetAllFilters();
+          }
+          currentTimeRef.current = t;
+          setCurrentTime(t);
+          setSeekVersion((v) => v + 1);
+        }}
+        attachedBelowDrawer={!dockCollapsed}
+      />
+      </div>
     </main>
   );
 }
