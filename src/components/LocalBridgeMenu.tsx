@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Power, RefreshCw } from 'lucide-react';
+import { Download, Loader2, Power, RefreshCw } from 'lucide-react';
 import type { CudaServerStatus } from '../types/mocap';
 
 interface LocalBridgeMenuProps {
@@ -7,6 +7,8 @@ interface LocalBridgeMenuProps {
   endpoint: string;
   isLocalHttp: boolean;
   isWaitingOnStartup: boolean;
+  downloadingModelId: 'google-gnm-v4' | 'meta-actionmesh-v2' | null;
+  onDownloadModel: (modelId: 'google-gnm-v4' | 'meta-actionmesh-v2') => void;
   onReconnect: () => void;
   onShutdownStudio: () => void;
 }
@@ -16,6 +18,8 @@ export function LocalBridgeMenu({
   endpoint,
   isLocalHttp,
   isWaitingOnStartup,
+  downloadingModelId,
+  onDownloadModel,
   onReconnect,
   onShutdownStudio,
 }: LocalBridgeMenuProps) {
@@ -63,6 +67,7 @@ export function LocalBridgeMenu({
 
   const amInstalled = Boolean(cudaStatus.installedModels?.actionMeshV2);
   const gnmInstalled = Boolean(cudaStatus.installedModels?.gnmV4);
+  const diag = cudaStatus.diagnostics;
 
   return (
     <div ref={rootRef} className="relative inline-flex items-center">
@@ -81,35 +86,86 @@ export function LocalBridgeMenu({
       {open && (
         <div
           role="menu"
-          className="absolute left-0 top-full mt-2 w-72 rounded-xl border border-slate-700/80 bg-[#0e1117]/95 backdrop-blur-md shadow-2xl p-3.5 text-xs text-slate-200 z-40"
+          className="absolute left-0 top-full mt-2 w-80 rounded-xl border border-slate-700/80 bg-[#0e1117]/95 backdrop-blur-md shadow-2xl p-3.5 text-xs text-slate-200 z-40"
         >
           <div className="flex items-start justify-between gap-2 pb-2.5 border-b border-slate-800">
             <div className="min-w-0">
               <div className="flex items-center gap-1.5 font-medium text-slate-100">
                 <span className={`h-1.5 w-1.5 rounded-full shrink-0 ${dotColor}`} aria-hidden="true" />
-                <span>{isConnected ? 'Local RTX Bridge Connected' : isWaiting ? 'Waiting for GPU Bridge…' : 'Local Bridge Offline'}</span>
+                <span>
+                  {isConnected
+                    ? 'Local RTX Bridge Connected'
+                    : isWaiting
+                      ? 'Waiting for GPU Bridge…'
+                      : 'Local Bridge Offline'}
+                </span>
               </div>
               <p className="mt-1 text-[11px] text-slate-400 truncate font-mono-tabular">
                 {isConnected
-                  ? `${cudaStatus.gpuName || 'CUDA GPU'}${cudaStatus.vramGb ? ` · ${cudaStatus.vramGb} GB` : ''}${cudaStatus.latencyMs ? ` · ${cudaStatus.latencyMs} ms` : ''}`
+                  ? `${cudaStatus.gpuName || 'CUDA GPU'}${cudaStatus.vramGb ? ` · ${cudaStatus.vramGb} GB` : ''}${cudaStatus.latencyMs ? ` · ${cudaStatus.latencyMs} ms` : ''}${diag?.pythonVersion ? ` · Py ${diag.pythonVersion}` : ''}`
                   : endpoint}
               </p>
             </div>
           </div>
 
           {isConnected ? (
-            <div className="py-2.5 space-y-1.5 border-b border-slate-800 text-[11px]">
-              <div className="flex items-center justify-between">
-                <span className="text-slate-400">Meta ActionMesh v2</span>
-                <span className={`font-mono-tabular ${amInstalled ? 'text-emerald-400' : 'text-amber-300'}`}>
-                  {amInstalled ? 'Weights Ready' : 'Fallback Active'}
-                </span>
+            <div className="py-2.5 space-y-2.5 border-b border-slate-800 text-[11px]">
+              <div className="space-y-1">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-slate-200 font-medium">Meta ActionMesh v2</span>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <span className={`font-mono-tabular ${amInstalled ? 'text-emerald-400' : 'text-amber-300'}`}>
+                      {amInstalled ? 'Weights Cached' : 'Fallback Active'}
+                    </span>
+                    {!amInstalled && (
+                      <button
+                        type="button"
+                        disabled={downloadingModelId !== null}
+                        onClick={() => onDownloadModel('meta-actionmesh-v2')}
+                        className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-800/80 hover:bg-slate-700 px-1.5 py-0.5 text-[10px] font-medium text-slate-200 disabled:opacity-50"
+                      >
+                        {downloadingModelId === 'meta-actionmesh-v2' ? (
+                          <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                        ) : (
+                          <Download className="h-2.5 w-2.5" />
+                        )}
+                        <span>{downloadingModelId === 'meta-actionmesh-v2' ? 'Pulling…' : 'Get'}</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+                {diag?.actionMeshReason && (
+                  <p className="text-[10px] leading-snug text-slate-400">{diag.actionMeshReason}</p>
+                )}
               </div>
-              <div className="flex items-center justify-between">
-                <span className="text-slate-400">Google GNM v4</span>
-                <span className={`font-mono-tabular ${gnmInstalled ? 'text-emerald-400' : 'text-amber-300'}`}>
-                  {gnmInstalled ? 'Weights Ready' : 'Fallback Active'}
-                </span>
+
+              <div className="space-y-1 pt-2 border-t border-slate-800/70">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-slate-200 font-medium">Google GNM v4</span>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <span className={`font-mono-tabular ${gnmInstalled ? 'text-emerald-400' : 'text-amber-300'}`}>
+                      {gnmInstalled ? 'Weights Cached' : 'Fallback Active'}
+                    </span>
+                    {!gnmInstalled && (
+                      <button
+                        type="button"
+                        disabled={downloadingModelId !== null}
+                        onClick={() => onDownloadModel('google-gnm-v4')}
+                        className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-800/80 hover:bg-slate-700 px-1.5 py-0.5 text-[10px] font-medium text-slate-200 disabled:opacity-50"
+                      >
+                        {downloadingModelId === 'google-gnm-v4' ? (
+                          <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                        ) : (
+                          <Download className="h-2.5 w-2.5" />
+                        )}
+                        <span>{downloadingModelId === 'google-gnm-v4' ? 'Pulling…' : 'Get'}</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+                {diag?.gnmReason && (
+                  <p className="text-[10px] leading-snug text-slate-400">{diag.gnmReason}</p>
+                )}
               </div>
             </div>
           ) : (
@@ -124,9 +180,7 @@ export function LocalBridgeMenu({
             {!isConnected && (
               <button
                 type="button"
-                onClick={() => {
-                  onReconnect();
-                }}
+                onClick={onReconnect}
                 disabled={cudaStatus.checking}
                 className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800/70 hover:bg-slate-700/80 disabled:opacity-50 px-3 py-1.5 text-xs font-medium text-slate-100 transition-colors"
               >

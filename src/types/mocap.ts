@@ -257,6 +257,15 @@ export interface CudaServerStatus {
     gnmV4: boolean;
     actionMeshV2: boolean;
   };
+  diagnostics?: {
+    pythonVersion?: string;
+    gitAvailable?: boolean;
+    gnmPkgInstalled?: boolean;
+    actionMeshRepoPresent?: boolean;
+    actionMeshCudaOps?: boolean;
+    gnmReason?: string;
+    actionMeshReason?: string;
+  };
   error: string | null;
   lastCheckedAt?: number | null;
   latencyMs?: number | null;

@@ -175,35 +175,88 @@ GNM_PIPELINE = None
 TORCHVISION_POSE = None
 
 
-def load_actionmesh_v2():
-    global ACTIONMESH_PIPELINE
-    if ACTIONMESH_PIPELINE is not None:
-        return ACTIONMESH_PIPELINE
-    try:
-        import actionmesh  # type: ignore
+def _has_module(name: str) -> bool:
+    import importlib.util
 
-        ACTIONMESH_PIPELINE = actionmesh.ActionMeshV2Pipeline.from_pretrained(
-            ACTIONMESH_CKPT or "facebook/ActionMeshV2",
-            torch_dtype=torch.float16 if DEVICE == "cuda" else torch.float32,
-        ).to(DEVICE)
-        print(f"[Meta ActionMesh v2] Loaded on {GPU_NAME} ({VRAM_GB} GB VRAM)")
-    except Exception:
-        ACTIONMESH_PIPELINE = None
-    return ACTIONMESH_PIPELINE
+    return importlib.util.find_spec(name) is not None
+
+
+def _actionmesh_script_path() -> Path:
+    return REPOS_DIR / "ActionMeshV2" / "inference" / "video_to_4d.py"
+
+
+def get_bridge_diagnostics() -> dict:
+    py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
+    py_ok_gnm = sys.version_info >= (3, 12)
+    git_ok = shutil.which("git") is not None
+    gnm_pkg = _has_module("gnm.prediction") or _has_module("gnm")
+    am_repo = _actionmesh_script_path().exists()
+    am_ops = _has_module("diso") and _has_module("gsplat")
+
+    gnm_dir = MODELS_DIR / "google_gnm_v4"
+    gmr_dir = MODELS_DIR / "google_gmr_v4"
+    gnm_weights = (gnm_dir.exists() and any(gnm_dir.iterdir())) or (gmr_dir.exists() and any(gmr_dir.iterdir()))
+
+    am_dir = MODELS_DIR / "meta_actionmesh_v2"
+    am_weights = am_dir.exists() and any(am_dir.iterdir())
+
+    if gnm_pkg and gnm_weights:
+        gnm_reason = "google/GNM v4 installed & weights cached (head/body preview adapter ready)"
+    elif not py_ok_gnm:
+        gnm_reason = f"Needs Python 3.12+ (bridge is Python {py_ver})"
+    elif not gnm_pkg and not gnm_weights:
+        gnm_reason = "Weights not downloaded yet · google/GNM package not installed"
+    elif not gnm_pkg:
+        gnm_reason = "Weights cached · install google/GNM (pip install -e .[predict])"
+    else:
+        gnm_reason = "google/GNM installed · click Download to cache v4 weights"
+
+    if am_repo and am_ops and am_weights:
+        am_reason = "ActionMeshV2 repo, CUDA ops & weights ready"
+    elif not git_ok:
+        am_reason = "Needs Git installed + CUDA C++ Build Tools (diso/gsplat)"
+    elif not am_repo:
+        am_reason = "ActionMeshV2 repo not cloned yet"
+    elif not am_ops:
+        am_reason = "Needs CUDA C++ Build Tools to compile diso & gsplat"
+    else:
+        am_reason = "Repo & CUDA ops ready · click Download to cache weights"
+
+    return {
+        "python_version": py_ver,
+        "git_available": git_ok,
+        "gnm_pkg_installed": gnm_pkg,
+        "actionmesh_repo_present": am_repo,
+        "actionmesh_cuda_ops": am_ops,
+        "gnm_weights_cached": gnm_weights,
+        "actionmesh_weights_cached": am_weights,
+        "gnm_reason": gnm_reason,
+        "actionmesh_reason": am_reason,
+    }
+
+
+def load_actionmesh_v2():
+    """Real ActionMeshV2 runs via inference/video_to_4d.py (requires diso + gsplat + weights)."""
+    return None
 
 
 def load_google_gnm():
+    """Real google/GNM v4 uses gnm.prediction.predictors.gmr.GMRModel.from_remote (Python 3.12+)."""
     global GNM_PIPELINE
     if GNM_PIPELINE is not None:
         return GNM_PIPELINE
     try:
-        import gnm  # type: ignore
+        from gnm import gnm_specs  # type: ignore
+        from gnm.prediction.models import catalog  # type: ignore
+        from gnm.prediction.predictors import gmr  # type: ignore
+        from gnm.shape import gnm_shape_specs  # type: ignore
 
-        GNM_PIPELINE = gnm.GNMPredictor.from_pretrained(
-            GNM_CKPT or "google/gnm-v4",
-            device=DEVICE,
+        GNM_PIPELINE = gmr.GMRModel.from_remote(
+            version=gnm_specs.GNMMajorVersion.V4,
+            variant=gnm_shape_specs.GNMShapeVariant.HEAD,
+            preset=catalog.GMRModelPreset.VIT_LARGE,
         )
-        print(f"[Google GNM v4] Loaded on {GPU_NAME} ({VRAM_GB} GB VRAM)")
+        print(f"[Google GNM v4] Loaded GMR HEAD predictor on {DEVICE}")
     except Exception:
         GNM_PIPELINE = None
     return GNM_PIPELINE
@@ -320,6 +373,7 @@ def download_full_model_weights(model_id: str) -> tuple[bool, str]:
     if model_id in ("google-gnm-v4", "gnm", "all"):
         targets.append(("Google GNM v4", "google/gnm-v4", MODELS_DIR / "google_gnm_v4"))
         targets.append(("Google GMR v4", "google/gmr-v4", MODELS_DIR / "google_gmr_v4"))
+        targets.append(("Google GLR v4", "google/glr-v4", MODELS_DIR / "google_glr_v4"))
         targets.append(("Google Expression Mapper v4", "google/gnm-expression-mapper-v4", MODELS_DIR / "google_gnm_expr_v4"))
     if model_id in ("meta-actionmesh-v2", "actionmesh", "all"):
         targets.append(("Meta ActionMesh v2", "facebook/ActionMeshV2", MODELS_DIR / "meta_actionmesh_v2"))
@@ -355,12 +409,11 @@ async def api_download_models(model_id: str = Form("google-gnm-v4")):
 
 @app.get("/health")
 def health():
-    am_pipe = load_actionmesh_v2()
-    gnm_pipe = load_google_gnm()
     installed = get_installed_model_flags()
+    diagnostics = get_bridge_diagnostics()
     models = [
-        "Meta ActionMesh v2" if (am_pipe or installed["actionmesh_v2"]) else f"ActionMesh CUDA ({DEVICE.upper()})",
-        "Google GNM v4" if (gnm_pipe or installed["gnm_v4"]) else "Google GNM + Face",
+        "Meta ActionMesh v2" if (diagnostics["actionmesh_repo_present"] and diagnostics["actionmesh_cuda_ops"] and installed["actionmesh_v2"]) else f"ActionMesh CUDA ({DEVICE.upper()})",
+        "Google GNM v4" if (diagnostics["gnm_pkg_installed"] and installed["gnm_v4"]) else "Google GNM + Face",
     ]
     return {
         "status": "ready",
@@ -370,6 +423,7 @@ def health():
         "model": " · ".join(models),
         "available_engines": ["actionmesh-v2", "google-gnm"],
         "installed_models": installed,
+        "diagnostics": diagnostics,
     }
 
 
@@ -556,7 +610,7 @@ async def reconstruct_google_gnm(
         screen_2d = None
         face_seq: list[dict[str, float] | None] = [None] * len(rgb_frames)
 
-        if gnm_pipe is not None:
+        if gnm_pipe is not None and hasattr(gnm_pipe, "predict_video"):
             with torch.inference_mode():
                 gnm_out = gnm_pipe.predict_video(rgb_frames, include_face=want_face)
                 joints_3d = gnm_out.extract_canonical_33_joints().cpu().numpy()

@@ -1533,6 +1533,8 @@ export default function App() {
                   endpoint={solverSettings.cudaEndpoint}
                   isLocalHttp={isLocalHttp}
                   isWaitingOnStartup={bridgeWaiting}
+                  downloadingModelId={downloadingModelId}
+                  onDownloadModel={handleDownloadFullModel}
                   onReconnect={handleTestCudaBridge}
                   onShutdownStudio={handleShutdownStudio}
                 />

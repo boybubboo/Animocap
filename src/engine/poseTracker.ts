@@ -1332,6 +1332,17 @@ export async function checkCudaBridgeServer(endpoint: string): Promise<CudaServe
             actionMeshV2: Boolean(data.installed_models.actionmesh_v2),
           }
         : undefined,
+      diagnostics: data.diagnostics
+        ? {
+            pythonVersion: data.diagnostics.python_version,
+            gitAvailable: Boolean(data.diagnostics.git_available),
+            gnmPkgInstalled: Boolean(data.diagnostics.gnm_pkg_installed),
+            actionMeshRepoPresent: Boolean(data.diagnostics.actionmesh_repo_present),
+            actionMeshCudaOps: Boolean(data.diagnostics.actionmesh_cuda_ops),
+            gnmReason: data.diagnostics.gnm_reason,
+            actionMeshReason: data.diagnostics.actionmesh_reason,
+          }
+        : undefined,
       error: null,
       lastCheckedAt: Date.now(),
       latencyMs,
