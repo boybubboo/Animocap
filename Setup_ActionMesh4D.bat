@@ -24,9 +24,14 @@ if not exist "%VPY%" goto no_venv
 echo [1/6] Detecting PyTorch CUDA version and GPU compute capability...
 set "TORCH_CUDA="
 set "GPU_ARCH="
-for /f "usebackq tokens=1,2 delims=|" %%A in (`"%VPY%" -c "import torch; c=torch.version.cuda or ''; cc=torch.cuda.get_device_capability(0) if torch.cuda.is_available() else (0,0); print(f'{c}|{cc[0]}.{cc[1]}')"`) do (
-    set "TORCH_CUDA=%%A"
-    set "GPU_ARCH=%%B"
+set "CUDA_INFO=%TEMP%\actionrig_cuda_info.txt"
+"%VPY%" -c "import torch; c=torch.version.cuda or ''; cc=torch.cuda.get_device_capability(0) if torch.cuda.is_available() else (0,0); print(f'{c}|{cc[0]}.{cc[1]}')" > "%CUDA_INFO%" 2>> "%LOG%"
+if exist "%CUDA_INFO%" (
+    for /f "usebackq tokens=1,2 delims=|" %%A in ("%CUDA_INFO%") do (
+        set "TORCH_CUDA=%%A"
+        set "GPU_ARCH=%%B"
+    )
+    del /q "%CUDA_INFO%" >nul 2>&1
 )
 echo   PyTorch CUDA : %TORCH_CUDA%
 echo   GPU Arch     : %GPU_ARCH%
@@ -149,8 +154,13 @@ exit /b 0
 :find_vcvars
 set "VS_PATH="
 set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
+set "VS_TMP=%TEMP%\actionrig_vs_path.txt"
 if exist "%VSWHERE%" (
-    for /f "usebackq tokens=*" %%P in (`"%VSWHERE%" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VS_PATH=%%P"
+    "%VSWHERE%" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath > "%VS_TMP%" 2>nul
+    if exist "%VS_TMP%" (
+        set /p VS_PATH=<"%VS_TMP%"
+        del /q "%VS_TMP%" >nul 2>&1
+    )
 )
 if not "%VS_PATH%"=="" if exist "%VS_PATH%\VC\Auxiliary\Build\vcvars64.bat" set "VCVARS=%VS_PATH%\VC\Auxiliary\Build\vcvars64.bat"
 if "%VCVARS%"=="" if exist "%ProgramFiles(x86)%\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat" set "VCVARS=%ProgramFiles(x86)%\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
