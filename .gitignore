@@ -11,4 +11,6 @@ coverage/
 local_bridge/repos/
 __pycache__/
 *.pyc
-
+public/assets/aistudio/
+.run_vcvars_tmp.bat
+.vcvars_env_tmp.txt

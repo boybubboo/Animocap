@@ -871,14 +871,27 @@ export function ControlDock(props: ControlDockProps) {
           {/* TAB 4: ENGINES & SOLVER (LIVE LOAD STATUS + MODEL TIER + LOCAL CUDA BRIDGE) */}
           {activeTab === 'solver' && (
             <div className="space-y-3.5">
-              {/* 1. Live Loaded Model Status Strip (focused on Body Pose + 52-Blendshape Face) */}
+              {/* 1. Live Loaded Model Status Strip (reflects Local CUDA when active, else Browser models) */}
               <div className="grid grid-cols-1 sm:grid-cols-2 divide-y sm:divide-y-0 sm:divide-x divide-slate-800/80 rounded-lg border border-slate-800/80 bg-[#121721]">
-                {/* Column A: Browser Body Pose Model */}
+                {/* Column A: Active Body Pose Engine */}
                 <div className="px-3 py-2 flex items-center justify-between gap-2 min-w-0">
                   <div className="min-w-0">
-                    <div className="text-[11px] text-slate-400">Body Pose Model</div>
+                    <div className="text-[11px] text-slate-400">
+                      {isRunningLocalCuda ? 'Body Pose Engine (Local RTX)' : 'Body Pose Model'}
+                    </div>
                     <div className="mt-0.5 flex items-center gap-1.5 text-xs font-medium min-w-0">
-                      {browserModelStatus.poseState === 'loading' ? (
+                      {isRunningLocalCuda ? (
+                        <>
+                          <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                          <span className="text-emerald-300 truncate">
+                            {solverSettings.engine === 'actionmesh-v2-cuda'
+                              ? cudaStatus.diagnostics?.actionMeshCudaOps
+                                ? 'ActionMesh v2 (CUDA)'
+                                : 'MediaPipe CUDA (ActionMesh ops pending)'
+                              : 'MediaPipe CUDA · Ready'}
+                          </span>
+                        </>
+                      ) : browserModelStatus.poseState === 'loading' ? (
                         <>
                           <Loader2 className="w-3.5 h-3.5 text-cyan-400 animate-spin shrink-0" />
                           <span className="text-cyan-300 truncate">
@@ -923,15 +936,26 @@ export function ControlDock(props: ControlDockProps) {
                   )}
                 </div>
 
-                {/* Column B: 52-Blendshape Face Model */}
+                {/* Column B: Face Engine / 52-Blendshape Model */}
                 <div className="px-3 py-2 flex items-center justify-between gap-2 min-w-0">
                   <div className="min-w-0">
-                    <div className="text-[11px] text-slate-400">Face Model (52 Blendshapes)</div>
+                    <div className="text-[11px] text-slate-400">
+                      {isRunningLocalCuda ? 'Face Engine (Local RTX)' : 'Face Model (52 Blendshapes)'}
+                    </div>
                     <div className="mt-0.5 flex items-center gap-1.5 text-xs font-medium min-w-0">
                       {!wantFaceModel ? (
                         <>
                           <CircleDashed className="w-3.5 h-3.5 text-slate-600 shrink-0" />
                           <span className="text-slate-500 truncate">Off</span>
+                        </>
+                      ) : isRunningLocalCuda ? (
+                        <>
+                          <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                          <span className="text-emerald-300 truncate">
+                            {cudaStatus.installedModels?.gnmV4 && cudaStatus.diagnostics?.gnmPkgInstalled
+                              ? 'Google GNM v4 HEAD + OpenXR'
+                              : 'MediaPipe FaceMesh · Ready'}
+                          </span>
                         </>
                       ) : browserModelStatus.faceState === 'loading' ? (
                         <>
@@ -1025,7 +1049,7 @@ export function ControlDock(props: ControlDockProps) {
                         { id: 'lite', label: 'Lite', hint: '5 MB', allowOnActionMesh: false },
                         { id: 'full', label: 'Full', hint: '9 MB', allowOnActionMesh: false },
                         { id: 'heavy', label: 'Heavy', hint: '30 MB · Best', allowOnActionMesh: false },
-                        { id: 'cuda-full', label: 'Local CUDA', hint: 'Optional', allowOnActionMesh: true },
+                        { id: 'cuda-full', label: 'Local CUDA', hint: cudaStatus.connected ? 'RTX' : 'Optional', allowOnActionMesh: true },
                       ] as const
                     ).map((tier) => {
                       const disabled =
@@ -1182,7 +1206,7 @@ export function ControlDock(props: ControlDockProps) {
                             <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
                             <span className="truncate">
                               Connected to <strong className="font-medium text-white">{cudaStatus.gpuName}</strong>
-                              {cudaStatus.vramGb ? ` (${cudaStatus.vramGb} GB VRAM)` : ''} · {cudaStatus.modelLoaded}
+                              {cudaStatus.vramGb ? ` · ${cudaStatus.vramGb} GB VRAM` : ''}
                             </span>
                           </>
                         ) : cudaStatus.lastCheckedAt ? (
@@ -1335,7 +1359,7 @@ export function ControlDock(props: ControlDockProps) {
                             {cudaStatus.diagnostics?.actionMeshRepoPresent &&
                             cudaStatus.diagnostics?.actionMeshCudaOps
                               ? 'ActionMesh v2 Engine Ready'
-                              : 'ActionMesh v2 Weights Cached · Needs C++ CUDA Tools'}
+                              : 'ActionMesh v2 Weights Cached · Run Setup_ActionMesh4D.bat'}
                           </span>
                         </span>
                       ) : (

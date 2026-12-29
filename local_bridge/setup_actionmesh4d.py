@@ -59,6 +59,18 @@ def run_stream(cmd: list[str] | str, *, env: dict[str, str] | None = None, cwd: 
 def find_vcvars64() -> Path | None:
     pf86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
     pf = os.environ.get("ProgramFiles", r"C:\Program Files")
+
+    # Prefer VS 2022 (officially supported by CUDA 12.x) over newer VS versions (e.g. 18/2026)
+    preferred = [
+        Path(pf86) / "Microsoft Visual Studio" / "2022" / "BuildTools" / "VC" / "Auxiliary" / "Build" / "vcvars64.bat",
+        Path(pf) / "Microsoft Visual Studio" / "2022" / "Community" / "VC" / "Auxiliary" / "Build" / "vcvars64.bat",
+        Path(pf) / "Microsoft Visual Studio" / "2022" / "Professional" / "VC" / "Auxiliary" / "Build" / "vcvars64.bat",
+        Path(pf) / "Microsoft Visual Studio" / "2022" / "Enterprise" / "VC" / "Auxiliary" / "Build" / "vcvars64.bat",
+    ]
+    for p in preferred:
+        if p.exists():
+            return p
+
     vswhere = Path(pf86) / "Microsoft Visual Studio" / "Installer" / "vswhere.exe"
     if vswhere.exists():
         try:
@@ -82,16 +94,6 @@ def find_vcvars64() -> Path | None:
                     return cand
         except Exception:
             pass
-
-    fallbacks = [
-        Path(pf86) / "Microsoft Visual Studio" / "2022" / "BuildTools" / "VC" / "Auxiliary" / "Build" / "vcvars64.bat",
-        Path(pf) / "Microsoft Visual Studio" / "2022" / "Community" / "VC" / "Auxiliary" / "Build" / "vcvars64.bat",
-        Path(pf) / "Microsoft Visual Studio" / "2022" / "Professional" / "VC" / "Auxiliary" / "Build" / "vcvars64.bat",
-        Path(pf) / "Microsoft Visual Studio" / "2022" / "Enterprise" / "VC" / "Auxiliary" / "Build" / "vcvars64.bat",
-    ]
-    for p in fallbacks:
-        if p.exists():
-            return p
     return None
 
 
@@ -123,26 +125,48 @@ def find_cuda_bin(preferred_mm: str) -> Path | None:
 def load_vcvars_env(vcvars: Path) -> dict[str, str]:
     bat = ROOT_DIR / ".run_vcvars_tmp.bat"
     tmp_env = ROOT_DIR / ".vcvars_env_tmp.txt"
+    tmp_err = ROOT_DIR / ".vcvars_err_tmp.txt"
     try:
         bat.write_text(
-            f'@echo off\r\ncall "{vcvars}" >nul\r\nset > "{tmp_env}"\r\n',
+            f'@echo off\r\ncall "{vcvars}" > "{tmp_err}" 2>&1\r\nset > "{tmp_env}"\r\n',
             encoding="utf-8",
         )
-        subprocess.check_call(["cmd.exe", "/c", str(bat)])
-        out = tmp_env.read_text(encoding="utf-8", errors="replace")
+        subprocess.call(["cmd.exe", "/c", str(bat)])
+        err_text = tmp_err.read_text(encoding="utf-8", errors="replace").strip() if tmp_err.exists() else ""
+        if err_text and _log_fp is not None:
+            _log_fp.write("\n--- vcvars64 output ---\n" + err_text + "\n")
+            _log_fp.flush()
+        out = tmp_env.read_text(encoding="utf-8", errors="replace") if tmp_env.exists() else ""
     finally:
-        for p in (bat, tmp_env):
+        for p in (bat, tmp_env, tmp_err):
             try:
                 if p.exists():
                     p.unlink()
             except OSError:
                 pass
-    env = os.environ.copy()
+
+    # Merge case-insensitively on Windows so cmd's "Path" overrides Python's "PATH"
+    upper_map: dict[str, str] = {}
+    env: dict[str, str] = {}
+    for k, v in os.environ.items():
+        uk = k.upper()
+        upper_map[uk] = k
+        env[k] = v
     for line in out.splitlines():
         if "=" in line and not line.startswith("="):
             k, v = line.split("=", 1)
-            if k:
-                env[k] = v
+            if not k:
+                continue
+            uk = k.upper()
+            if uk in upper_map and upper_map[uk] != k:
+                env.pop(upper_map[uk], None)
+            upper_map[uk] = k
+            env[k] = v
+
+    # Normalize a single uppercase PATH key for subprocess & shutil.which
+    path_key = upper_map.get("PATH")
+    if path_key and path_key != "PATH":
+        env["PATH"] = env.pop(path_key)
     return env
 
 
@@ -273,9 +297,19 @@ def main() -> int:
     env["USE_NINJA"] = "1"
     env["PYTHONUNBUFFERED"] = "1"
 
-    if shutil.which("cl", path=env.get("PATH")) is None:
+    # CUDA 12.6 officially targets MSVC up to VS 2022; allow newer VS (e.g. \18\) cleanly
+    if "\\18\\" in str(vcvars):
+        log_print("  [INFO] Using VS 18 with CUDA 12.6 - enabling -allow-unsupported-compiler for nvcc.")
+        prev_flags = env.get("NVCC_APPEND_FLAGS", "").strip()
+        if "-allow-unsupported-compiler" not in prev_flags:
+            env["NVCC_APPEND_FLAGS"] = f"{prev_flags} -allow-unsupported-compiler".strip()
+
+    cl_path = shutil.which("cl", path=env.get("PATH"))
+    if cl_path is None:
         log_print("[ERROR] vcvars64.bat loaded but cl.exe is not on PATH.")
+        log_print("Make sure the 'C++ x64/x86 build tools' component is checked inside Visual Studio Installer, or check setup_actionmesh4d.log.")
         return 1
+    log_print(f"  [OK] cl.exe: {cl_path}")
     if shutil.which("nvcc", path=env.get("PATH")) is None:
         log_print("[ERROR] CUDA bin found but nvcc.exe is not runnable.")
         return 1
