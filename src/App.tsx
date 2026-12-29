@@ -1183,8 +1183,20 @@ export default function App() {
     async (modelId: 'google-gnm-v4' | 'meta-actionmesh-v2') => {
       const label = modelId === 'google-gnm-v4' ? 'Google GNM v4' : 'Meta ActionMesh v2';
 
-      // If local CUDA bridge is already connected, trigger live HuggingFace weight download directly!
+      // If local CUDA bridge is already connected, avoid re-downloading cached weights
       if (cudaStatus.connected) {
+        const alreadyCached =
+          modelId === 'google-gnm-v4'
+            ? Boolean(cudaStatus.installedModels?.gnmV4)
+            : Boolean(cudaStatus.installedModels?.actionMeshV2);
+        if (alreadyCached) {
+          const extra =
+            modelId === 'meta-actionmesh-v2' && !cudaStatus.diagnostics?.actionMeshCudaOps
+              ? ` ${cudaStatus.diagnostics?.actionMeshReason || 'Install CUDA C++ Build Tools to compile diso & gsplat.'}`
+              : '';
+          showNotice('info', `${label} weights are already cached locally — no re-download needed.${extra}`);
+          return;
+        }
         setDownloadingModelId(modelId);
         showNotice('info', `Downloading full ${label} weights into your local CUDA bridge...`);
         try {
@@ -1218,7 +1230,15 @@ export default function App() {
         `Downloaded ${filename} — run "python ${filename}" to automatically pull full ${label} weights and start your local CUDA bridge.`
       );
     },
-    [cudaStatus.connected, showNotice, solverSettings.cudaEndpoint]
+    [
+      cudaStatus.connected,
+      cudaStatus.diagnostics?.actionMeshCudaOps,
+      cudaStatus.diagnostics?.actionMeshReason,
+      cudaStatus.installedModels?.actionMeshV2,
+      cudaStatus.installedModels?.gnmV4,
+      showNotice,
+      solverSettings.cudaEndpoint,
+    ]
   );
 
   const handleLoadMesh4dFile = useCallback(

@@ -1277,67 +1277,86 @@ export function ControlDock(props: ControlDockProps) {
                     )}
                   </div>
 
-                  {/* Full Local Weight Installers (kept contextually inside Local CUDA section) */}
+                  {/* Full Local Weight Status / Installers (kept contextually inside Local CUDA section) */}
                   <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                     <span className="text-slate-400">
-                      Full local weights (runs on CUDA bridge):
+                      Full local weights (CUDA bridge):
                     </span>
-                    <div className="flex flex-wrap items-center gap-2">
-                      <button
-                        type="button"
-                        disabled={downloadingModelId !== null}
-                        onClick={() => onDownloadFullModel('google-gnm-v4')}
-                        className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 disabled:opacity-50 ${
-                          cudaStatus.installedModels?.gnmV4
-                            ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
-                            : 'border-cyan-500/40 bg-cyan-500/10 text-cyan-300 hover:bg-cyan-500/20'
-                        }`}
-                      >
-                        {cudaStatus.installedModels?.gnmV4 ? (
-                          <CheckCircle2 className="w-3.5 h-3.5" />
-                        ) : (
-                          <Download className="w-3.5 h-3.5" />
-                        )}
-                        <span>
-                          {downloadingModelId === 'google-gnm-v4'
-                            ? 'Downloading GNM v4...'
-                            : cudaStatus.installedModels?.gnmV4
-                              ? cudaStatus.diagnostics?.gnmPkgInstalled
-                                ? 'GNM v4 Engine Ready'
-                                : 'GNM v4 Weights Cached'
+                    <div className="flex flex-wrap items-center gap-3">
+                      {cudaStatus.installedModels?.gnmV4 ? (
+                        <span
+                          className="flex items-center gap-1.5 text-xs font-medium text-emerald-300 whitespace-nowrap"
+                          title={cudaStatus.diagnostics?.gnmReason || 'Google GNM v4 weights cached locally'}
+                        >
+                          <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                          <span>
+                            {cudaStatus.diagnostics?.gnmPkgInstalled
+                              ? 'GNM v4 Engine Ready'
+                              : 'GNM v4 Weights Cached'}
+                          </span>
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={downloadingModelId !== null}
+                          onClick={() => onDownloadFullModel('google-gnm-v4')}
+                          className="flex items-center gap-1.5 rounded-lg border border-cyan-500/40 bg-cyan-500/10 px-2.5 py-1 text-xs font-medium text-cyan-300 hover:bg-cyan-500/20 transition-colors whitespace-nowrap shrink-0 disabled:opacity-50"
+                        >
+                          {downloadingModelId === 'google-gnm-v4' ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <Download className="w-3.5 h-3.5" />
+                          )}
+                          <span>
+                            {downloadingModelId === 'google-gnm-v4'
+                              ? 'Downloading GNM v4...'
                               : 'Download Full GNM v4'}
-                        </span>
-                      </button>
+                          </span>
+                        </button>
+                      )}
 
-                      <button
-                        type="button"
-                        disabled={downloadingModelId !== null}
-                        onClick={() => onDownloadFullModel('meta-actionmesh-v2')}
-                        className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 disabled:opacity-50 ${
-                          cudaStatus.installedModels?.actionMeshV2
-                            ? cudaStatus.diagnostics?.actionMeshRepoPresent &&
-                              cudaStatus.diagnostics?.actionMeshCudaOps
-                              ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
-                              : 'border-amber-500/40 bg-amber-500/10 text-amber-300'
-                            : 'border-amber-500/40 bg-amber-500/10 text-amber-300 hover:bg-amber-500/20'
-                        }`}
-                      >
-                        {cudaStatus.installedModels?.actionMeshV2 ? (
-                          <CheckCircle2 className="w-3.5 h-3.5" />
-                        ) : (
-                          <Download className="w-3.5 h-3.5" />
-                        )}
-                        <span>
-                          {downloadingModelId === 'meta-actionmesh-v2'
-                            ? 'Downloading ActionMesh v2...'
-                            : cudaStatus.installedModels?.actionMeshV2
-                              ? cudaStatus.diagnostics?.actionMeshRepoPresent &&
-                                cudaStatus.diagnostics?.actionMeshCudaOps
-                                ? 'ActionMesh v2 Engine Ready'
-                                : 'ActionMesh v2 Weights Cached'
-                              : 'Download ActionMesh v2'}
+                      <span className="text-slate-700 hidden sm:inline" aria-hidden="true">|</span>
+
+                      {cudaStatus.installedModels?.actionMeshV2 ? (
+                        <span
+                          className={`flex items-center gap-1.5 text-xs font-medium whitespace-nowrap ${
+                            cudaStatus.diagnostics?.actionMeshRepoPresent &&
+                            cudaStatus.diagnostics?.actionMeshCudaOps
+                              ? 'text-emerald-300'
+                              : 'text-amber-300'
+                          }`}
+                          title={
+                            cudaStatus.diagnostics?.actionMeshReason ||
+                            'ActionMesh v2 weights cached locally'
+                          }
+                        >
+                          <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                          <span>
+                            {cudaStatus.diagnostics?.actionMeshRepoPresent &&
+                            cudaStatus.diagnostics?.actionMeshCudaOps
+                              ? 'ActionMesh v2 Engine Ready'
+                              : 'ActionMesh v2 Weights Cached · Needs C++ CUDA Tools'}
+                          </span>
                         </span>
-                      </button>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={downloadingModelId !== null}
+                          onClick={() => onDownloadFullModel('meta-actionmesh-v2')}
+                          className="flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-2.5 py-1 text-xs font-medium text-amber-300 hover:bg-amber-500/20 transition-colors whitespace-nowrap shrink-0 disabled:opacity-50"
+                        >
+                          {downloadingModelId === 'meta-actionmesh-v2' ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <Download className="w-3.5 h-3.5" />
+                          )}
+                          <span>
+                            {downloadingModelId === 'meta-actionmesh-v2'
+                              ? 'Downloading ActionMesh v2...'
+                              : 'Download ActionMesh v2'}
+                          </span>
+                        </button>
+                      )}
                     </div>
                   </div>
                 </div>
@@ -1641,6 +1660,9 @@ export function ControlDock(props: ControlDockProps) {
                   {cudaStatus.connected && cudaStatus.diagnostics?.actionMeshReason && (
                     <span className="block mt-1 text-[11px] font-mono-tabular text-amber-300/90">
                       Local bridge: {cudaStatus.diagnostics.actionMeshReason}
+                      {!(cudaStatus.diagnostics.actionMeshCudaOps) && (
+                        <> — double-click <span className="text-slate-100">Setup_ActionMesh4D.bat</span> in your Animocap folder, then restart Studio.</>
+                      )}
                     </span>
                   )}
                 </div>

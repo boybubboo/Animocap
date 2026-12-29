@@ -221,7 +221,7 @@ def get_bridge_diagnostics() -> dict:
     elif not am_repo:
         am_reason = "ActionMeshV2 repo not cloned yet"
     elif not am_ops:
-        am_reason = "Needs CUDA C++ Build Tools to compile diso & gsplat"
+        am_reason = "Run Setup_ActionMesh4D.bat once to compile diso & gsplat"
     else:
         am_reason = "Repo & CUDA ops ready · click Download to cache weights"
 
