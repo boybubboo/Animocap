@@ -808,7 +808,13 @@ export function StageViewport({
       const compareSolver = compareSolverRef.current;
 
       if (solver) {
-        if (live && liveFrameRef.current) {
+        if (settings.previewRestPose) {
+          solver.applyPreviewRestPose(settings);
+          if (isCompareActive && compareSolver) {
+            compareSolver.applyPreviewRestPose(settings);
+          }
+          compareDeltaCmRef.current = null;
+        } else if (live && liveFrameRef.current) {
           const liveFrame = liveFrameRef.current;
           const liveFace = settings.captureFace ? liveFrame.faceBlendshapes ?? undefined : undefined;
           solver.applyPoseFrame(

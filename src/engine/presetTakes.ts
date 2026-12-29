@@ -158,10 +158,19 @@ function buildWorldLandmarksFromAngles(a: SkeletonAngles): PoseLandmark3D[] {
   }));
 }
 
-function projectToScreenLandmarks(world: PoseLandmark3D[]): PoseLandmark3D[] {
+const PRESET_ASPECT = 16 / 9;
+const PRESET_SCALE_Y = 0.44;
+const PRESET_SCALE_X = PRESET_SCALE_Y / PRESET_ASPECT;
+
+function projectToScreenLandmarks(
+  world: PoseLandmark3D[],
+  pelvisX: number,
+  pelvisY: number
+): PoseLandmark3D[] {
   return world.map((w) => ({
-    x: 0.5 - w.x * 0.42,
-    y: 0.52 + w.y * 0.44,
+    // Real MediaPipe image coords: actor's left (+w.x) appears on viewer's right (x > 0.5)
+    x: 0.5 + (w.x + pelvisX) * PRESET_SCALE_X,
+    y: 0.52 + (w.y - (pelvisY - 0.94)) * PRESET_SCALE_Y,
     z: w.z,
     visibility: w.visibility ?? 0.99,
   }));
@@ -177,22 +186,40 @@ function generateTake(
 ): MotionTake {
   const count = Math.floor(duration * fps);
   const frames: MotionFrame[] = [];
+  const floorSamples: number[] = [];
+
   for (let i = 0; i <= count; i++) {
     const t = i / fps;
     const phase = (t / duration) * Math.PI * 2;
     const angles = evaluator(t, phase);
     const worldLandmarks = buildWorldLandmarksFromAngles(angles);
+    const landmarks = projectToScreenLandmarks(worldLandmarks, angles.pelvisX, angles.pelvisY);
     const faceBlendshapes = faceEvaluator ? faceEvaluator(t, phase) : undefined;
+
+    const lowestFootY = Math.max(
+      landmarks[27].y,
+      landmarks[28].y,
+      landmarks[29].y,
+      landmarks[30].y,
+      landmarks[31].y,
+      landmarks[32].y
+    );
+    floorSamples.push(lowestFootY);
+
     frames.push({
       time: t,
       worldLandmarks,
-      landmarks: projectToScreenLandmarks(worldLandmarks),
+      landmarks,
       source: 'preset',
       confidence: 0.99,
       faceBlendshapes,
       faceConfidence: faceBlendshapes ? 0.98 : undefined,
     });
   }
+
+  floorSamples.sort((a, b) => a - b);
+  const floorY = floorSamples[Math.floor(floorSamples.length * 0.85)] ?? 0.92;
+
   return {
     id,
     name,
@@ -203,6 +230,13 @@ function generateTake(
     engineLabel: faceEvaluator ? 'Studio Demo + Face' : 'Studio Demo',
     hasFaceCapture: Boolean(faceEvaluator),
     createdAt: Date.now(),
+    referenceScreenHip: {
+      x: 0.5,
+      y: 0.52,
+      torsoHeight: 0.46 * PRESET_SCALE_Y,
+      aspect: PRESET_ASPECT,
+      floorY,
+    },
   };
 }
 

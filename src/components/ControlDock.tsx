@@ -46,6 +46,8 @@ export type DockTab = 'capture' | 'character' | 'files' | 'solver' | 'export';
 interface ControlDockProps {
   collapsed: boolean;
   onToggleCollapsed: () => void;
+  rigControlsVisible: boolean;
+  onToggleRigControls: () => void;
   activeTab: DockTab;
   onTabChange: (tab: DockTab) => void;
 
@@ -135,6 +137,8 @@ export function ControlDock(props: ControlDockProps) {
   const {
     collapsed,
     onToggleCollapsed,
+    rigControlsVisible,
+    onToggleRigControls,
     activeTab,
     onTabChange,
     takes,
@@ -229,7 +233,7 @@ export function ControlDock(props: ControlDockProps) {
     <div
       className="fixed bottom-3 sm:bottom-4 inset-x-0 mx-auto z-20 transition-transform duration-200 ease-out"
       style={{
-        width: 'min(940px, 95vw)',
+        width: 'min(780px, 95vw)',
         paddingBottom: 'env(safe-area-inset-bottom, 0px)',
         transform: collapsed ? 'translateY(calc(100% - 34px))' : 'translateY(0)',
       }}
@@ -258,8 +262,8 @@ export function ControlDock(props: ControlDockProps) {
         }}
       />
 
-      {/* Collapse / Expand Handle */}
-      <div className="flex justify-center">
+      {/* Collapse / Expand & Rig Wings Handles */}
+      <div className="flex justify-center gap-1.5">
         <button
           type="button"
           onClick={onToggleCollapsed}
@@ -268,6 +272,19 @@ export function ControlDock(props: ControlDockProps) {
           {collapsed ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
           <span>{collapsed ? 'Show Controls' : 'Hide Controls'}</span>
           <span className="text-slate-500 font-mono-tabular">(H)</span>
+        </button>
+        <button
+          type="button"
+          onClick={onToggleRigControls}
+          className={`flex items-center gap-1.5 rounded-t-lg border border-b-0 px-3.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-amber-500 ${
+            rigControlsVisible
+              ? 'border-amber-500/40 bg-[#151821] text-amber-300 hover:text-amber-200'
+              : 'border-slate-800 bg-[#0e1117] text-slate-400 hover:text-white'
+          }`}
+        >
+          <Sliders className="w-3.5 h-3.5" />
+          <span>{rigControlsVisible ? 'Hide Rig Wings' : 'Rig Controls'}</span>
+          <span className="text-slate-500 font-mono-tabular">(B)</span>
         </button>
       </div>
 

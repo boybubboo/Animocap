@@ -120,6 +120,51 @@ export type ModelQualityTier = 'lite' | 'full' | 'heavy' | 'cuda-full';
 
 export type CompareMode = 'off' | 'side-by-side' | 'ghost';
 
+export interface BoneOffsetConfig {
+  pitchDeg: number; // -60 to +60 local X offset
+  yawDeg: number; // -60 to +60 local Y offset
+  rollDeg: number; // -60 to +60 local Z offset
+  gain: number; // 0 to 1.5 motion multiplier (0 = locked/rigid, 1 = 100% capture)
+  locked: boolean; // When true, freezes bone at rest pose + manual Euler offset
+}
+
+export interface RigStructureOffsets {
+  armSpreadDeg: number; // -30 to +30 shoulder/arm clearance from torso
+  legSpreadDeg: number; // -20 to +20 hip/stance width adjustment
+  spinePitchDeg: number; // -25 to +25 upright posture / camera tilt lean correction
+  floorOffsetCm: number; // -15 to +15 vertical sole contact height fine-tune (cm)
+  depthGain: number; // 0 to 1.5 monocular 3D Z depth intensity multiplier
+}
+
+export interface StillPoseCalibration {
+  capturedAt: number;
+  label: string;
+  torsoPitchOffset: number; // rad
+  torsoRollOffset: number; // rad
+  torsoYawOffset: number; // rad
+  headPitchOffset: number; // rad
+  headYawOffset: number; // rad
+  headRollOffset: number; // rad
+  floorY?: number;
+  torsoHeight?: number;
+}
+
+export const DEFAULT_RIG_STRUCTURE: RigStructureOffsets = {
+  armSpreadDeg: 0,
+  legSpreadDeg: 0,
+  spinePitchDeg: 0,
+  floorOffsetCm: 0,
+  depthGain: 0.85,
+};
+
+export const DEFAULT_BONE_OFFSET: BoneOffsetConfig = {
+  pitchDeg: 0,
+  yawDeg: 0,
+  rollDeg: 0,
+  gain: 1.0,
+  locked: false,
+};
+
 export interface SolverSettings {
   engine: SolverEngineMode;
   modelTier: ModelQualityTier; // Lite -> Full -> Heavy (Browser GPU) -> Local CUDA Full Neural
@@ -136,6 +181,10 @@ export interface SolverSettings {
   backFacingStabilizer: boolean; // Prevent 180-deg front/back flips when standing still with back to camera
   captureFace: boolean; // Capture 52 ARKit/OpenXR facial blendshapes with Google GNM engine
   faceExpressionGain: number; // 0.5 to 1.6 facial expression intensity multiplier
+  rigStructure: RigStructureOffsets; // Global body shape, stance & floor clearance offsets
+  boneOffsets: Partial<Record<CanonicalBoneId, BoneOffsetConfig>>; // Per-bone local Euler offsets, gain & lock
+  stillPoseCalibration: StillPoseCalibration | null; // Captured neutral stance calibration reference
+  previewRestPose: boolean; // Hold rig in calibrated rest pose + bone offsets for live sculpting
 }
 
 export interface RigInfo {

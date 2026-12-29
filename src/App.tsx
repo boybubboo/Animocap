@@ -4,6 +4,7 @@ import { ActingMonitor } from './components/ActingMonitor';
 import { FaceMonitor } from './components/FaceMonitor';
 import { CompareBar } from './components/CompareBar';
 import { ControlDock, type DockTab } from './components/ControlDock';
+import { RigControlWings } from './components/RigControlWings';
 import { createPresetActingTakes } from './engine/presetTakes';
 import { detectWebGlCapabilities, probeWebGpuAdapter } from './engine/gpuDetect';
 import {
@@ -25,6 +26,7 @@ import {
   exportAnimatedGlb,
   exportAnimationClipJson,
   exportMotionBvh,
+  sampleInterpolatedFrame,
   triggerDownload,
 } from './engine/animationExporter';
 import {
@@ -34,21 +36,25 @@ import {
   readAssetBlobFromStorage,
   saveAssetToStorage,
 } from './engine/assetStorage';
-import type {
-  BoneMapping,
-  CameraPreset,
-  CanonicalBoneId,
-  CompareMode,
-  CudaServerStatus,
-  FaceBlendshapes,
-  GpuCapabilities,
-  MotionFrame,
-  MotionTake,
-  PoseLandmark3D,
-  RigInfo,
-  SolverEngineMode,
-  SolverSettings,
-  UploadedAssetMeta,
+import {
+  DEFAULT_BONE_OFFSET,
+  DEFAULT_RIG_STRUCTURE,
+  type BoneMapping,
+  type BoneOffsetConfig,
+  type CameraPreset,
+  type CanonicalBoneId,
+  type CompareMode,
+  type CudaServerStatus,
+  type FaceBlendshapes,
+  type GpuCapabilities,
+  type MotionFrame,
+  type MotionTake,
+  type PoseLandmark3D,
+  type RigInfo,
+  type RigStructureOffsets,
+  type SolverEngineMode,
+  type SolverSettings,
+  type UploadedAssetMeta,
 } from './types/mocap';
 
 export default function App() {
@@ -67,6 +73,7 @@ export default function App() {
 
   // Dock & Viewport Controls
   const [dockCollapsed, setDockCollapsed] = useState(false);
+  const [rigControlsVisible, setRigControlsVisible] = useState(true);
   const [activeTab, setActiveTab] = useState<DockTab>('capture');
   const [cameraPreset, setCameraPreset] = useState<CameraPreset>('three-quarter');
   const [cameraPresetTrigger, setCameraPresetTrigger] = useState(0);
@@ -101,6 +108,10 @@ export default function App() {
     backFacingStabilizer: true,
     captureFace: true,
     faceExpressionGain: 1.0,
+    rigStructure: { ...DEFAULT_RIG_STRUCTURE },
+    boneOffsets: {},
+    stillPoseCalibration: null,
+    previewRestPose: false,
   });
   const solverSettingsRef = useRef(solverSettings);
   solverSettingsRef.current = solverSettings;
@@ -201,13 +212,15 @@ export default function App() {
     };
   }, []);
 
-  // Keyboard shortcuts (H = toggle HUD, Space = Play/Pause)
+  // Keyboard shortcuts (H = toggle Dock, B = toggle Rig Control Wings, Space = Play/Pause)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement)?.tagName;
       if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
       if (e.key === 'h' || e.key === 'H') {
         setDockCollapsed((c) => !c);
+      } else if (e.key === 'b' || e.key === 'B') {
+        setRigControlsVisible((v) => !v);
       } else if (e.code === 'Space' && !isWebcamActive) {
         e.preventDefault();
         setIsPlaying((p) => !p);
@@ -1039,6 +1052,157 @@ export default function App() {
   );
 
   // ============================================================================
+  // Rig Structure, Per-Bone Offsets & Still-Pose Calibration
+  // ============================================================================
+
+  const MIRROR_BONE_PAIR_MAP: Partial<Record<CanonicalBoneId, CanonicalBoneId>> = useMemo(
+    () => ({
+      leftShoulder: 'rightShoulder',
+      rightShoulder: 'leftShoulder',
+      leftUpperArm: 'rightUpperArm',
+      rightUpperArm: 'leftUpperArm',
+      leftLowerArm: 'rightLowerArm',
+      rightLowerArm: 'leftLowerArm',
+      leftHand: 'rightHand',
+      rightHand: 'leftHand',
+      leftUpperLeg: 'rightUpperLeg',
+      rightUpperLeg: 'leftUpperLeg',
+      leftLowerLeg: 'rightLowerLeg',
+      rightLowerLeg: 'leftLowerLeg',
+      leftFoot: 'rightFoot',
+      rightFoot: 'leftFoot',
+    }),
+    []
+  );
+
+  const handleUpdateStructure = useCallback((patch: Partial<RigStructureOffsets>) => {
+    setSolverSettings((prev) => ({
+      ...prev,
+      rigStructure: { ...prev.rigStructure, ...patch },
+    }));
+  }, []);
+
+  const handleResetStructure = useCallback(() => {
+    setSolverSettings((prev) => ({
+      ...prev,
+      rigStructure: { ...DEFAULT_RIG_STRUCTURE },
+    }));
+  }, []);
+
+  const handleUpdateBoneOffset = useCallback(
+    (boneId: CanonicalBoneId, patch: Partial<BoneOffsetConfig>, mirrorPair: boolean) => {
+      setSolverSettings((prev) => {
+        const nextOffsets = { ...prev.boneOffsets };
+        const current = { ...DEFAULT_BONE_OFFSET, ...(nextOffsets[boneId] || {}) };
+        nextOffsets[boneId] = { ...current, ...patch };
+
+        if (mirrorPair) {
+          const partner = MIRROR_BONE_PAIR_MAP[boneId];
+          if (partner) {
+            const partnerCurrent = { ...DEFAULT_BONE_OFFSET, ...(nextOffsets[partner] || {}) };
+            const mirroredPatch: Partial<BoneOffsetConfig> = {};
+            if (patch.pitchDeg !== undefined) mirroredPatch.pitchDeg = patch.pitchDeg;
+            if (patch.yawDeg !== undefined) mirroredPatch.yawDeg = -patch.yawDeg;
+            if (patch.rollDeg !== undefined) mirroredPatch.rollDeg = -patch.rollDeg;
+            if (patch.gain !== undefined) mirroredPatch.gain = patch.gain;
+            if (patch.locked !== undefined) mirroredPatch.locked = patch.locked;
+            nextOffsets[partner] = { ...partnerCurrent, ...mirroredPatch };
+          }
+        }
+
+        return { ...prev, boneOffsets: nextOffsets };
+      });
+    },
+    [MIRROR_BONE_PAIR_MAP]
+  );
+
+  const handleResetBoneOffset = useCallback(
+    (boneId: CanonicalBoneId, mirrorPair: boolean) => {
+      setSolverSettings((prev) => {
+        const nextOffsets = { ...prev.boneOffsets };
+        delete nextOffsets[boneId];
+        if (mirrorPair) {
+          const partner = MIRROR_BONE_PAIR_MAP[boneId];
+          if (partner) delete nextOffsets[partner];
+        }
+        return { ...prev, boneOffsets: nextOffsets };
+      });
+    },
+    [MIRROR_BONE_PAIR_MAP]
+  );
+
+  const handleResetAllBones = useCallback(() => {
+    setSolverSettings((prev) => ({
+      ...prev,
+      boneOffsets: {},
+    }));
+    showNotice('info', 'Reset all per-bone offsets to neutral.');
+  }, [showNotice]);
+
+  const handleCaptureStillPose = useCallback(() => {
+    const solver = viewportHandleRef.current?.getSolver();
+    if (!solver) return;
+
+    const frame =
+      isWebcamActive && liveFrameRef.current
+        ? liveFrameRef.current
+        : activeTake && activeTake.frames.length > 0
+          ? sampleInterpolatedFrame(activeTake, currentTimeRef.current)
+          : null;
+
+    if (!frame) {
+      showNotice('error', 'No active pose frame available to calibrate.');
+      return;
+    }
+
+    const vid = monitorVideoRef.current;
+    const aspect =
+      vid && vid.videoWidth > 0 && vid.videoHeight > 0 ? vid.videoWidth / vid.videoHeight : 16 / 9;
+
+    const t = Math.max(0, currentTimeRef.current);
+    const mins = Math.floor(t / 60);
+    const secs = Math.floor(t % 60);
+    const frames = Math.floor((t % 1) * 30);
+    const label = isWebcamActive
+      ? 'Live Neutral'
+      : `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}.${String(frames).padStart(2, '0')}`;
+
+    const cal = solver.captureStillPoseCalibration(frame, solverSettingsRef.current, label, aspect);
+    if (!cal) {
+      showNotice('error', 'Could not detect a clear full-body pose in this frame for calibration.');
+      return;
+    }
+
+    setSolverSettings((prev) => ({
+      ...prev,
+      stillPoseCalibration: cal,
+      previewRestPose: false,
+    }));
+    viewportHandleRef.current?.resetAllFilters();
+    showNotice(
+      'info',
+      `Calibrated still pose at ${label} (zeroed torso tilt, head center & floor baseline).`
+    );
+  }, [activeTake, isWebcamActive, showNotice]);
+
+  const handleClearStillPose = useCallback(() => {
+    setSolverSettings((prev) => ({
+      ...prev,
+      stillPoseCalibration: null,
+    }));
+    viewportHandleRef.current?.resetAllFilters();
+    showNotice('info', 'Cleared still-pose calibration.');
+  }, [showNotice]);
+
+  const handleTogglePreviewRestPose = useCallback(() => {
+    setSolverSettings((prev) => ({
+      ...prev,
+      previewRestPose: !prev.previewRestPose,
+    }));
+    viewportHandleRef.current?.resetAllFilters();
+  }, []);
+
+  // ============================================================================
   // Bake & Export (Animated GLB / BVH / Clip JSON)
   // ============================================================================
 
@@ -1047,7 +1211,8 @@ export default function App() {
     if (!solver || !activeTake) return;
     setIsExporting(true);
     try {
-      await exportAnimatedGlb(solver, activeTake, solverSettings, exportClipName, exportFps);
+      const exportSettings: SolverSettings = { ...solverSettings, previewRestPose: false };
+      await exportAnimatedGlb(solver, activeTake, exportSettings, exportClipName, exportFps);
       showNotice('info', `Exported animated character "${exportClipName}.glb" (${exportFps} FPS).`);
     } catch (err) {
       showNotice('error', err instanceof Error ? `GLB export error: ${err.message}` : 'Failed to export GLB.');
@@ -1061,7 +1226,8 @@ export default function App() {
     if (!solver || !activeTake) return;
     setIsExporting(true);
     try {
-      exportMotionBvh(solver, activeTake, solverSettings, exportClipName, exportFps);
+      const exportSettings: SolverSettings = { ...solverSettings, previewRestPose: false };
+      exportMotionBvh(solver, activeTake, exportSettings, exportClipName, exportFps);
       showNotice('info', `Exported "${exportClipName}.bvh" ready for FBX/Blender/Maya retargeting.`);
     } catch (err) {
       showNotice('error', err instanceof Error ? `BVH export error: ${err.message}` : 'Failed to export BVH.');
@@ -1073,7 +1239,8 @@ export default function App() {
   const handleExportJson = useCallback(() => {
     const solver = viewportHandleRef.current?.getSolver();
     if (!solver || !activeTake) return;
-    exportAnimationClipJson(solver, activeTake, solverSettings, exportClipName, exportFps);
+    const exportSettings: SolverSettings = { ...solverSettings, previewRestPose: false };
+    exportAnimationClipJson(solver, activeTake, exportSettings, exportClipName, exportFps);
     showNotice('info', `Exported Three.js AnimationClip "${exportClipName}.clip.json".`);
   }, [activeTake, exportClipName, exportFps, showNotice, solverSettings]);
 
@@ -1296,10 +1463,28 @@ export default function App() {
         </div>
       )}
 
+      {/* Left & Right Bottom-Half Rig Calibration, Shape & Per-Bone Control Wings */}
+      <RigControlWings
+        visible={rigControlsVisible}
+        solverSettings={solverSettings}
+        boneMapping={boneMapping}
+        canCaptureStillPose={Boolean((isWebcamActive && liveFrameRef.current) || (activeTake && activeTake.frames.length > 0))}
+        onUpdateStructure={handleUpdateStructure}
+        onResetStructure={handleResetStructure}
+        onUpdateBoneOffset={handleUpdateBoneOffset}
+        onResetBoneOffset={handleResetBoneOffset}
+        onResetAllBones={handleResetAllBones}
+        onCaptureStillPose={handleCaptureStillPose}
+        onClearStillPose={handleClearStillPose}
+        onTogglePreviewRestPose={handleTogglePreviewRestPose}
+      />
+
       {/* Unified Collapsible Bottom Control Dock */}
       <ControlDock
         collapsed={dockCollapsed}
         onToggleCollapsed={() => setDockCollapsed((c) => !c)}
+        rigControlsVisible={rigControlsVisible}
+        onToggleRigControls={() => setRigControlsVisible((v) => !v)}
         activeTab={activeTab}
         onTabChange={setActiveTab}
         takes={takes}

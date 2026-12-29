@@ -1,12 +1,14 @@
 import * as THREE from 'three';
 import type {
   BoneMapping,
+  BoneOffsetConfig,
   CanonicalBoneId,
   FaceBlendshapes,
   MotionFrame,
   PoseLandmark3D,
   RigInfo,
   SolverSettings,
+  StillPoseCalibration,
 } from '../types/mocap';
 
 // ============================================================================
@@ -242,7 +244,14 @@ const _qIkCurWorld = new THREE.Quaternion();
 const _qChestBasis = new THREE.Quaternion();
 const _qHeadRel = new THREE.Quaternion();
 const _qHeadTarget = new THREE.Quaternion();
+const _qCalInv = new THREE.Quaternion();
+const _qBoneOffset = new THREE.Quaternion();
+const _qAdjustedTarget = new THREE.Quaternion();
+const _qRelDelta = new THREE.Quaternion();
+const _vRelAxis = new THREE.Vector3();
 const _eHead = new THREE.Euler(0, 0, 0, 'YXZ');
+const _eCal = new THREE.Euler(0, 0, 0, 'YXZ');
+const _eBoneOffset = new THREE.Euler(0, 0, 0, 'YXZ');
 const _vHeadRaw = new THREE.Vector3();
 const _vHeadFiltered = new THREE.Vector3();
 const _worldForward = new THREE.Vector3(0, 0, 1);
@@ -404,6 +413,7 @@ export class HumanoidRetargetSolver {
   private hasPrevMidShoulder = false;
 
   private smoothedQuats: Partial<Record<CanonicalBoneId, THREE.Quaternion>> = {};
+  private activeBoneOffsets: Partial<Record<CanonicalBoneId, BoneOffsetConfig>> = {};
 
   // Universal facial morph targets (GLB/FBX ARKit/OpenXR/RPM/CC4) + Built-in StudioFaceRig parts
   private morphMeshes: THREE.Mesh[] = [];
@@ -930,11 +940,216 @@ export class HumanoidRetargetSolver {
   }
 
   /**
+   * Captures a neutral Still-Pose Calibration from any paused video frame or live pose.
+   * Records torso pitch/yaw/roll bias (corrects camera tilt & posture lean), neutral head angle,
+   * standing floor baseline (floorY), and actor torso scale so subsequent motion is zeroed accurately.
+   */
+  public captureStillPoseCalibration(
+    frame: Pick<MotionFrame, 'worldLandmarks' | 'landmarks' | 'headRotation'>,
+    settings: SolverSettings,
+    label: string,
+    aspect = 16 / 9
+  ): StillPoseCalibration | null {
+    const wl = frame.worldLandmarks;
+    if (!wl || wl.length < 33) return null;
+    const mirrorSign = settings.mirror ? -1 : 1;
+    const iLSh = settings.mirror ? 12 : 11;
+    const iRSh = settings.mirror ? 11 : 12;
+    const iLHip = settings.mirror ? 24 : 23;
+    const iRHip = settings.mirror ? 23 : 24;
+    const iLEar = settings.mirror ? 8 : 7;
+    const iREar = settings.mirror ? 7 : 8;
+    const iLEye = settings.mirror ? 5 : 2;
+    const iREye = settings.mirror ? 2 : 5;
+
+    const scr = frame.landmarks && frame.landmarks.length >= 33 ? frame.landmarks : null;
+    let floorY: number | undefined;
+    let torsoHeight: number | undefined;
+
+    // 1. Measure standing 2D floor line and torso scale
+    let isTrue2D = false;
+    if (scr) {
+      const mHipX = (scr[iLHip].x + scr[iRHip].x) * 0.5;
+      const mHipY = (scr[iLHip].y + scr[iRHip].y) * 0.5;
+      const mShX = (scr[iLSh].x + scr[iRSh].x) * 0.5;
+      const mShY = (scr[iLSh].y + scr[iRSh].y) * 0.5;
+      const tLen = Math.hypot((mShX - mHipX) * aspect, mShY - mHipY);
+      isTrue2D = Math.hypot(mHipX, mHipY) > 0.12 && tLen > 0.05;
+      if (isTrue2D) {
+        torsoHeight = tLen;
+        let maxFootY = -Infinity;
+        for (const idx of [27, 28, 29, 30, 31, 32]) {
+          if ((scr[idx].visibility ?? 1) > 0.25 && scr[idx].y > maxFootY) {
+            maxFootY = scr[idx].y;
+          }
+        }
+        if (Number.isFinite(maxFootY)) floorY = maxFootY;
+      }
+    }
+
+    // 2. Measure neutral torso pitch / yaw / roll relative to upright camera-facing stance
+    const midHip = new THREE.Vector3(
+      (wl[iLHip].x + wl[iRHip].x) * 0.5 * mirrorSign,
+      -(wl[iLHip].y + wl[iRHip].y) * 0.5,
+      -(wl[iLHip].z + wl[iRHip].z) * 0.5
+    );
+    const midSh = new THREE.Vector3(
+      (wl[iLSh].x + wl[iRSh].x) * 0.5 * mirrorSign,
+      -(wl[iLSh].y + wl[iRSh].y) * 0.5,
+      -(wl[iLSh].z + wl[iRSh].z) * 0.5
+    );
+    const up = midSh.clone().sub(midHip);
+    let torsoPitchOffset = 0;
+    let torsoRollOffset = 0;
+    let torsoYawOffset = 0;
+
+    if (up.lengthSq() > 1e-5) {
+      up.normalize();
+      // Pitch (forward/back lean) & Roll (sideways tilt)
+      torsoPitchOffset = THREE.MathUtils.clamp(Math.atan2(up.z, Math.max(0.2, up.y)), -0.45, 0.45);
+      torsoRollOffset = THREE.MathUtils.clamp(-Math.atan2(up.x, Math.max(0.2, up.y)), -0.45, 0.45);
+    }
+
+    const shX = new THREE.Vector3(
+      (wl[iLSh].x - wl[iRSh].x) * mirrorSign,
+      -(wl[iLSh].y - wl[iRSh].y),
+      -(wl[iLSh].z - wl[iRSh].z)
+    );
+    if (shX.lengthSq() > 1e-5) {
+      shX.normalize();
+      // Only zero modest standing camera-angle yaw bias (< 35 deg) so back-to-camera isn't inverted
+      if (shX.x > 0.5) {
+        torsoYawOffset = THREE.MathUtils.clamp(Math.atan2(-shX.z, shX.x), -0.6, 0.6);
+      }
+    }
+
+    // 3. Measure neutral head pitch / yaw / roll
+    let headPitchOffset = 0;
+    let headYawOffset = 0;
+    let headRollOffset = 0;
+    if (frame.headRotation) {
+      headPitchOffset = THREE.MathUtils.clamp(frame.headRotation[0], -0.6, 0.6);
+      headYawOffset = THREE.MathUtils.clamp(frame.headRotation[1] * mirrorSign, -0.7, 0.7);
+      headRollOffset = THREE.MathUtils.clamp(frame.headRotation[2] * mirrorSign, -0.5, 0.5);
+    } else if (isTrue2D && scr) {
+      const sNose = scr[0];
+      const sLEar = scr[iLEar];
+      const sREar = scr[iREar];
+      const sLEye = scr[iLEye];
+      const sREye = scr[iREye];
+      const earDx = (sLEar.x - sREar.x) * aspect;
+      const earDy = sLEar.y - sREar.y;
+      const earSpan = Math.hypot(earDx, earDy);
+      const eyeDx = (sLEye.x - sREye.x) * aspect;
+      const eyeDy = sLEye.y - sREye.y;
+      const eyeSpan = Math.hypot(eyeDx, eyeDy);
+      const headScale = Math.max(earSpan, eyeSpan * 1.95, (torsoHeight ?? 0.28) * 0.34, 0.035);
+      if (earSpan > 0.015) {
+        const axX = earDx / earSpan;
+        const axY = earDy / earSpan;
+        const midEarX = (sLEar.x + sREar.x) * 0.5;
+        const midEarY = (sLEar.y + sREar.y) * 0.5;
+        const nRelX = (sNose.x - midEarX) * aspect;
+        const nRelY = sNose.y - midEarY;
+        const dnX = -axY;
+        const dnY = axX;
+        const signDn = dnY >= 0 ? 1 : -1;
+        headYawOffset = THREE.MathUtils.clamp(((nRelX * axX + nRelY * axY) / headScale) * 1.95, -0.65, 0.65);
+        headPitchOffset = THREE.MathUtils.clamp(
+          (((nRelX * dnX * signDn + nRelY * dnY * signDn) / headScale) - 0.07) * 2.15,
+          -0.55,
+          0.55
+        );
+      }
+      if (eyeSpan > 0.015) {
+        headRollOffset = THREE.MathUtils.clamp(-Math.atan2(eyeDy, eyeDx) * mirrorSign, -0.45, 0.45);
+      }
+    }
+
+    return {
+      capturedAt: Date.now(),
+      label,
+      torsoPitchOffset,
+      torsoRollOffset,
+      torsoYawOffset,
+      headPitchOffset,
+      headYawOffset,
+      headRollOffset,
+      floorY,
+      torsoHeight,
+    };
+  }
+
+  /**
+   * Renders the rig in its calibrated neutral Rest Pose WITH all Rig Structure & Per-Bone Offsets applied.
+   * Lets users sculpt exact shoulder clearance, stance width, spine posture, floor height, and individual bone angles live.
+   */
+  public applyPreviewRestPose(settings: SolverSettings) {
+    this.activeBoneOffsets = settings.boneOffsets || {};
+    const rigStruct = settings.rigStructure;
+    const armRad = THREE.MathUtils.degToRad((settings.armOffsetDeg || 0) + (rigStruct?.armSpreadDeg || 0));
+    const legRad = THREE.MathUtils.degToRad(rigStruct?.legSpreadDeg || 0);
+    const spineRad = THREE.MathUtils.degToRad(rigStruct?.spinePitchDeg || 0);
+    const floorShiftM = (rigStruct?.floorOffsetCm || 0) * 0.01;
+
+    const order: CanonicalBoneId[] = [
+      'hips',
+      'spine',
+      'chest',
+      'neck',
+      'head',
+      'leftShoulder',
+      'leftUpperArm',
+      'leftLowerArm',
+      'leftHand',
+      'rightShoulder',
+      'rightUpperArm',
+      'rightLowerArm',
+      'rightHand',
+      'leftUpperLeg',
+      'leftLowerLeg',
+      'leftFoot',
+      'rightUpperLeg',
+      'rightLowerLeg',
+      'rightFoot',
+    ];
+
+    for (const id of order) {
+      const cal = this.calibrated[id];
+      if (!cal) continue;
+      cal.bone.position.copy(cal.restLocalPos);
+      _qDelta.identity();
+      if (id === 'spine' && Math.abs(spineRad) > 1e-4) {
+        _qDelta.setFromAxisAngle(_vHipsX.set(1, 0, 0), spineRad * 0.45);
+      } else if (id === 'chest' && Math.abs(spineRad) > 1e-4) {
+        _qDelta.setFromAxisAngle(_vHipsX.set(1, 0, 0), spineRad * 0.55);
+      } else if (id === 'leftUpperArm' && Math.abs(armRad) > 1e-4) {
+        _qDelta.setFromAxisAngle(_worldForward, armRad);
+      } else if (id === 'rightUpperArm' && Math.abs(armRad) > 1e-4) {
+        _qDelta.setFromAxisAngle(_worldForward, -armRad);
+      } else if (id === 'leftUpperLeg' && Math.abs(legRad) > 1e-4) {
+        _qDelta.setFromAxisAngle(_worldForward, legRad);
+      } else if (id === 'rightUpperLeg' && Math.abs(legRad) > 1e-4) {
+        _qDelta.setFromAxisAngle(_worldForward, -legRad);
+      }
+      this.applyWorldDeltaToBone(id, cal, _qDelta, 1.0, 0, 0);
+      cal.bone.updateMatrixWorld(true);
+    }
+
+    const hipsCal = this.calibrated.hips;
+    if (hipsCal) {
+      const invScale = this.rootScale > 0 ? 1 / this.rootScale : 1;
+      hipsCal.bone.position.y = hipsCal.restLocalPos.y + floorShiftM * invScale;
+      hipsCal.bone.updateMatrixWorld(true);
+    }
+  }
+
+  /**
    * High-accuracy pose solver supporting:
    *  1) Direct 6-DoF Meta ActionMesh v2 / SMPL-X / Google GNM per-joint quaternions & root position
    *  2) Anatomically Clamped Swing-Twist Limb Solving (eliminates elbow/forearm 180° inversion & crossover)
    *  3) Full 3D Orientation Support (upright, crouching, rolling, handstands, horizontal floorwork)
-   *  4) Screen-to-World Global Root Trajectory Fusion + 2-Bone IK Foot Pinning + Facial Blendshape Solving
+   *  4) 2D-Locked 3D Skeleton Fusion + Still-Pose Calibration + Per-Bone Offsets + Zero-Bounce Leg IK
    */
   public applyPoseFrame(
     frame: Pick<
@@ -945,6 +1160,14 @@ export class HumanoidRetargetSolver {
     settings: SolverSettings,
     referenceScreenHip?: { x: number; y: number; torsoHeight: number; aspect?: number; floorY?: number }
   ) {
+    this.activeBoneOffsets = settings.boneOffsets || {};
+
+    // Static Rest Pose Sculpting Preview (applies structure + all per-bone offsets live)
+    if (settings.previewRestPose) {
+      this.applyPreviewRestPose(settings);
+      return;
+    }
+
     // Drive facial morph targets / StudioFaceRig whenever face blendshapes exist (or decay cleanly to neutral)
     this.applyFaceBlendshapes(frame.faceBlendshapes, dt, settings);
 
@@ -1084,6 +1307,7 @@ export class HumanoidRetargetSolver {
     const wLHipRaw = worldLandmarks[flipCompensate ? LR_SWAP_INDEX[iLHip] : iLHip];
     const wRHipRaw = worldLandmarks[flipCompensate ? LR_SWAP_INDEX[iRHip] : iRHip];
     const wMidHipZ = (wLHipRaw.z + wRHipRaw.z) * 0.5;
+    const depthGain = THREE.MathUtils.clamp(settings.rigStructure?.depthGain ?? 0.85, 0, 1.5);
 
     // Anisotropic anti-jitter One-Euro filters:
     //  - X/Y stay crisp to match the pixel-accurate 2D video silhouette
@@ -1100,7 +1324,7 @@ export class HumanoidRetargetSolver {
       const wLm = worldLandmarks[srcIdx];
       const wx = wLm.x * mirrorSign;
       const wy = -wLm.y;
-      const wz = -(wLm.z - wMidHipZ);
+      const wz = -(wLm.z - wMidHipZ) * depthGain;
 
       let rx = wx;
       let ry = wy;
@@ -1270,6 +1494,14 @@ export class HumanoidRetargetSolver {
           _mBasis.makeBasis(_vAxisX, _vAxisY, _vAxisZ);
           _qDelta.setFromRotationMatrix(_mBasis);
 
+          // Apply captured Still-Pose neutral torso calibration (zeroes out camera tilt / posture bias)
+          const stillCal = settings.stillPoseCalibration;
+          if (stillCal) {
+            _eCal.set(-stillCal.torsoPitchOffset, -stillCal.torsoYawOffset, -stillCal.torsoRollOffset, 'YXZ');
+            _qCalInv.setFromEuler(_eCal);
+            _qDelta.premultiply(_qCalInv);
+          }
+
           this.applyWorldDeltaToBone('hips', hipsCal, _qDelta, 1.0, dt, torsoSmoothing);
         }
       }
@@ -1305,6 +1537,19 @@ export class HumanoidRetargetSolver {
 
         _mBasis.makeBasis(_vAxisX, _vAxisY, _vAxisZ);
         _qDelta.setFromRotationMatrix(_mBasis);
+
+        const stillCal = settings.stillPoseCalibration;
+        if (stillCal) {
+          _eCal.set(-stillCal.torsoPitchOffset, -stillCal.torsoYawOffset, -stillCal.torsoRollOffset, 'YXZ');
+          _qCalInv.setFromEuler(_eCal);
+          _qDelta.premultiply(_qCalInv);
+        }
+
+        const spinePitchRad = THREE.MathUtils.degToRad(settings.rigStructure?.spinePitchDeg ?? 0);
+        if (Math.abs(spinePitchRad) > 1e-4) {
+          _qOffset.setFromAxisAngle(_vChestX, spinePitchRad);
+          _qDelta.premultiply(_qOffset);
+        }
 
         if (spineCal) {
           this.applyWorldDeltaToBone('spine', spineCal, _qDelta, 0.5, dt, torsoSmoothing);
@@ -1448,6 +1693,14 @@ export class HumanoidRetargetSolver {
         }
       }
 
+      // Subtract captured Still-Pose head neutral bias so looking straight ahead = 0°
+      const headCalRef = settings.stillPoseCalibration;
+      if (headCalRef) {
+        targetPitch = THREE.MathUtils.clamp(targetPitch - headCalRef.headPitchOffset, -0.95, 0.95);
+        targetYaw = THREE.MathUtils.clamp(targetYaw - headCalRef.headYawOffset, -1.3, 1.3);
+        targetRoll = THREE.MathUtils.clamp(targetRoll - headCalRef.headRollOffset, -0.75, 0.75);
+      }
+
       // Smooth head Euler angles with dedicated adaptive One-Euro filter (crisp nods/turns, zero micro-shake)
       _vHeadRaw.set(targetPitch, targetYaw, targetRoll);
       if (dt > 0 && settings.smoothing > 0.01) {
@@ -1483,8 +1736,11 @@ export class HumanoidRetargetSolver {
       }
     }
 
-    // 6. Anatomically Clamped Swing-Twist Limbs + 2D-Velocity Stationary Hand Stabilization
-    const armOffsetRad = THREE.MathUtils.degToRad(settings.armOffsetDeg);
+    // 6. Anatomically Clamped Swing-Twist Limbs + Rig Structure Clearance Offsets
+    const armOffsetRad = THREE.MathUtils.degToRad(
+      (settings.armOffsetDeg || 0) + (settings.rigStructure?.armSpreadDeg || 0)
+    );
+    const legSpreadRad = THREE.MathUtils.degToRad(settings.rigStructure?.legSpreadDeg || 0);
 
     this.solveArmChain(
       'leftUpperArm',
@@ -1529,6 +1785,7 @@ export class HumanoidRetargetSolver {
       p[iLAnkle],
       p[iLHeel],
       p[iLFoot],
+      legSpreadRad,
       settings,
       dt
     );
@@ -1542,6 +1799,7 @@ export class HumanoidRetargetSolver {
       p[iRAnkle],
       p[iRHeel],
       p[iRFoot],
+      -legSpreadRad,
       settings,
       dt
     );
@@ -1549,11 +1807,12 @@ export class HumanoidRetargetSolver {
     // 7. Stateless Single-Pass Zero-Bounce Floor Grounding + Dual-Foot Pinning & Smooth 2-Bone Leg IK
     if (hipsCal) {
       const invScale = this.rootScale > 0 ? 1 / this.rootScale : 1;
+      const floorOffsetM = (settings.rigStructure?.floorOffsetCm ?? 0) * 0.01;
       if (settings.footLock) {
         const lFoot = this.calibrated.leftFoot;
         const rFoot = this.calibrated.rightFoot;
-        const lFootClearance = this.leftSoleHeight;
-        const rFootClearance = this.rightSoleHeight;
+        const lFootClearance = this.leftSoleHeight + floorOffsetM;
+        const rFootClearance = this.rightSoleHeight + floorOffsetM;
 
         // Gather pixel-accurate 2D screen foot positions (+Y is down in image coordinates)
         let has2dFeet = false;
@@ -1561,7 +1820,7 @@ export class HumanoidRetargetSolver {
         let rScrFootY = 0;
         let lScrFootX = 0;
         let rScrFootX = 0;
-        let refFloorY = referenceScreenHip?.floorY ?? 0;
+        let refFloorY = settings.stillPoseCalibration?.floorY ?? referenceScreenHip?.floorY ?? 0;
 
         if (isTrueScreen2D && scrLms) {
           const sLA = getScr(iLAnkle);
@@ -1717,9 +1976,15 @@ export class HumanoidRetargetSolver {
         hipsCal.bone.position.y = this.prevPelvisY;
         hipsCal.bone.updateMatrixWorld(true);
 
-        // Stage B: Exact Analytic 2-Bone Leg IK pins BOTH planted feet cleanly to y = 0
+        // Stage B: Exact Analytic 2-Bone Leg IK pins BOTH planted feet cleanly to y = 0 (unless leg is manually locked)
         if (lFoot && rFoot && dt > 0) {
-          if (this.leftFootPin.lockWeight > 0.01) {
+          const leftLegLocked = Boolean(
+            this.activeBoneOffsets.leftUpperLeg?.locked || this.activeBoneOffsets.leftLowerLeg?.locked
+          );
+          const rightLegLocked = Boolean(
+            this.activeBoneOffsets.rightUpperLeg?.locked || this.activeBoneOffsets.rightLowerLeg?.locked
+          );
+          if (!leftLegLocked && this.leftFootPin.lockWeight > 0.01) {
             this.solveTwoBoneLegIK(
               'leftUpperLeg',
               'leftLowerLeg',
@@ -1729,7 +1994,7 @@ export class HumanoidRetargetSolver {
               _vHipsZ
             );
           }
-          if (this.rightFootPin.lockWeight > 0.01) {
+          if (!rightLegLocked && this.rightFootPin.lockWeight > 0.01) {
             this.solveTwoBoneLegIK(
               'rightUpperLeg',
               'rightLowerLeg',
@@ -1748,7 +2013,7 @@ export class HumanoidRetargetSolver {
         this.pelvisPinOffsetX = 0;
         this.pelvisPinOffsetZ = 0;
         hipsCal.bone.position.y =
-          hipsCal.restLocalPos.y + this.filteredRootOffset.y * settings.rootMotionScale * invScale;
+          hipsCal.restLocalPos.y + (this.filteredRootOffset.y * settings.rootMotionScale + floorOffsetM) * invScale;
       }
       hipsCal.bone.updateMatrixWorld(true);
     }
@@ -2181,15 +2446,20 @@ export class HumanoidRetargetSolver {
     anklePt: THREE.Vector3,
     heelPt: THREE.Vector3,
     footTipPt: THREE.Vector3,
+    legSpreadRad: number,
     settings: SolverSettings,
     dt: number
   ) {
-    // 1. Thigh: hip -> knee swing + knee bend plane twist clamped to natural hip rotation
+    // 1. Thigh: hip -> knee swing + stance spread offset + knee bend plane twist clamped to natural hip rotation
     const thighCal = this.calibrated[thighId];
     if (thighCal) {
       _vDir.copy(kneePt).sub(hipPt);
       if (_vDir.lengthSq() > 1e-6) {
         _vDir.normalize();
+        if (Math.abs(legSpreadRad) > 1e-4) {
+          _qOffset.setFromAxisAngle(_vHipsZ, legSpreadRad);
+          _vDir.applyQuaternion(_qOffset).normalize();
+        }
         if (settings.poleVectorTwist) {
           _vNextDir.copy(anklePt).sub(kneePt);
           if (_vNextDir.lengthSq() > 1e-6) _vNextDir.normalize();
@@ -2329,23 +2599,63 @@ export class HumanoidRetargetSolver {
     dt: number,
     smoothing: number
   ) {
+    // Apply per-bone Lock, Motion Gain (0%..150%), and local Euler (Pitch/Yaw/Roll) offsets
+    _qAdjustedTarget.copy(localTarget);
+    const boneOff = this.activeBoneOffsets[boneId];
+    if (boneOff) {
+      if (boneOff.locked) {
+        _qAdjustedTarget.copy(cal.restLocalQuat);
+      } else if (Math.abs(boneOff.gain - 1.0) > 0.005) {
+        // Scale delta rotation from restLocalQuat -> localTarget by boneOff.gain (supports 0..1.5 smoothly)
+        _qRelDelta.copy(cal.restLocalQuat).invert().multiply(_qAdjustedTarget);
+        if (_qRelDelta.w < 0) {
+          _qRelDelta.set(-_qRelDelta.x, -_qRelDelta.y, -_qRelDelta.z, -_qRelDelta.w);
+        }
+        const halfAngle = Math.acos(THREE.MathUtils.clamp(_qRelDelta.w, -1, 1));
+        const sinHalf = Math.sin(halfAngle);
+        if (sinHalf > 1e-4) {
+          _vRelAxis.set(_qRelDelta.x / sinHalf, _qRelDelta.y / sinHalf, _qRelDelta.z / sinHalf);
+          const scaledAngle = THREE.MathUtils.clamp(halfAngle * 2 * boneOff.gain, -Math.PI * 0.96, Math.PI * 0.96);
+          _qRelDelta.setFromAxisAngle(_vRelAxis, scaledAngle);
+          _qAdjustedTarget.copy(cal.restLocalQuat).multiply(_qRelDelta);
+        } else {
+          _qAdjustedTarget.copy(cal.restLocalQuat);
+        }
+      }
+
+      if (
+        Math.abs(boneOff.pitchDeg) > 0.05 ||
+        Math.abs(boneOff.yawDeg) > 0.05 ||
+        Math.abs(boneOff.rollDeg) > 0.05
+      ) {
+        _eBoneOffset.set(
+          THREE.MathUtils.degToRad(boneOff.pitchDeg),
+          THREE.MathUtils.degToRad(boneOff.yawDeg),
+          THREE.MathUtils.degToRad(boneOff.rollDeg),
+          'YXZ'
+        );
+        _qBoneOffset.setFromEuler(_eBoneOffset);
+        _qAdjustedTarget.multiply(_qBoneOffset);
+      }
+    }
+
     if (dt > 0 && smoothing > 0.02) {
       let prev = this.smoothedQuats[boneId];
       if (!prev) {
-        prev = localTarget.clone();
+        prev = _qAdjustedTarget.clone();
         this.smoothedQuats[boneId] = prev;
       } else {
         // Adaptive angular velocity damping: ultra-steady on micro-jitter (< 3°), crisp on intentional moves
-        const angDiff = prev.angleTo(localTarget);
+        const angDiff = prev.angleTo(_qAdjustedTarget);
         const microSuppress = THREE.MathUtils.smoothstep(angDiff, 0.006, 0.055);
         const baseLambda = THREE.MathUtils.lerp(22, 4.5, smoothing);
         const lambda = baseLambda * (0.24 + 0.76 * microSuppress);
         const alpha = 1 - Math.exp(-lambda * dt);
-        prev.slerp(localTarget, alpha);
+        prev.slerp(_qAdjustedTarget, alpha);
       }
       cal.bone.quaternion.copy(prev);
     } else {
-      cal.bone.quaternion.copy(localTarget);
+      cal.bone.quaternion.copy(_qAdjustedTarget);
     }
   }
 
