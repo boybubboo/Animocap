@@ -42,16 +42,16 @@ echo "[2/3] Starting local dual-engine Python bridge on http://127.0.0.1:8765 ..
 "$PY_CMD" local_bridge/actionrig_dual_bridge.py &
 BRIDGE_PID=$!
 
-echo "[3/3] Starting ActionRig Studio web app on http://localhost:3000 ..."
-npm run dev &
+echo "[3/3] Starting ActionRig Studio web app on http://localhost:3173 ..."
+./node_modules/.bin/vite --port 3173 --strictPort --host 127.0.0.1 &
 WEB_PID=$!
 
 sleep 4
 if command -v open >/dev/null 2>&1; then
-  open "http://localhost:3000"
+  open "http://localhost:3173"
 elif command -v xdg-open >/dev/null 2>&1; then
-  xdg-open "http://localhost:3000" >/dev/null 2>&1 || true
+  xdg-open "http://localhost:3173" >/dev/null 2>&1 || true
 fi
 
-echo "ActionRig Studio running at http://localhost:3000 (Ctrl+C to stop both)."
+echo "ActionRig Studio running at http://localhost:3173 (Ctrl+C to stop both)."
 wait "$WEB_PID"

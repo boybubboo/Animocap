@@ -50,16 +50,16 @@ echo [2/3] Starting local RTX GPU bridge: Google GNM + Meta ActionMesh v2...
 echo       First launch auto-installs PyTorch CUDA inside .actionmesh_venv.
 start "ActionRig GPU Bridge - Port 8765" /D "%~dp0." cmd /k %PY_CMD% local_bridge\actionrig_dual_bridge.py
 
-REM 5. Launch Vite dev server on http://localhost:3000 in its own window
-echo [3/3] Starting ActionRig Studio at http://localhost:3000 ...
-start "ActionRig Web App - Port 3000" /D "%~dp0." cmd /k npm run dev
+REM 5. Launch Vite dev server on dedicated http://localhost:3173 in its own window
+echo [3/3] Starting ActionRig Studio at http://localhost:3173 ...
+start "ActionRig Web App - Port 3173" /D "%~dp0." cmd /k node_modules\.bin\vite.cmd --port 3173 --strictPort --host 127.0.0.1
 
-REM Wait briefly so Vite binds port 3000, then open the browser automatically
+REM Wait briefly so Vite binds port 3173, then open the browser automatically
 ping 127.0.0.1 -n 5 >nul
-start "" "http://localhost:3000"
+start "" "http://localhost:3173"
 
 echo.
-echo Done! Your browser is opening http://localhost:3000
+echo Done! Your browser is opening http://localhost:3173
 echo ActionRig will auto-connect to the GPU bridge once it finishes booting.
 echo Keep the two terminal windows open while using the studio.
 echo.
