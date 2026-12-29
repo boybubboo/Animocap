@@ -1228,7 +1228,7 @@ export async function reconstructVideoWithActionMeshCuda(
     throw new Error('ActionMesh v2 server returned invalid or empty frame sequence.');
   }
 
-  const frames: MotionFrame[] = payload.frames.map(
+  const rawFrames: MotionFrame[] = payload.frames.map(
     (
       f: {
         time: number;
@@ -1253,6 +1253,13 @@ export async function reconstructVideoWithActionMeshCuda(
       headRotation: f.headRotation,
     })
   );
+
+  // Run full anti-flip, limb-swap repair, median despike & bidirectional smoothing on CUDA trajectories
+  const facingStable = stabilizeBackToCameraFlips(rawFrames);
+  const repaired = repairLimbSwaps(facingStable);
+  const bodySmoothed = applyTemporalConsistencyPass(repaired, 3);
+  const hasFace = bodySmoothed.some((f) => Boolean(f.faceBlendshapes || f.headRotation));
+  const frames = hasFace ? applyFaceBlendshapeSmoothing(bodySmoothed, 2) : bodySmoothed;
 
   const referenceScreenHip = computeReferenceScreenHip(frames);
   onProgress?.(100, 'Meta ActionMesh v2 CUDA reconstruction ready');
@@ -1310,7 +1317,7 @@ export async function reconstructVideoWithGoogleGnmCuda(
     throw new Error('Google GNM server returned invalid or empty frame sequence.');
   }
 
-  const frames: MotionFrame[] = payload.frames.map(
+  const rawFrames: MotionFrame[] = payload.frames.map(
     (
       f: {
         time: number;
@@ -1337,6 +1344,13 @@ export async function reconstructVideoWithGoogleGnmCuda(
       headRotation: f.headRotation,
     })
   );
+
+  // Run full anti-flip, limb-swap repair, median despike & bidirectional smoothing on Google GNM CUDA trajectories
+  const facingStable = stabilizeBackToCameraFlips(rawFrames);
+  const repaired = repairLimbSwaps(facingStable);
+  const bodySmoothed = applyTemporalConsistencyPass(repaired, 3);
+  const hasFaceOrHead = bodySmoothed.some((f) => Boolean(f.faceBlendshapes || f.headRotation));
+  const frames = hasFaceOrHead ? applyFaceBlendshapeSmoothing(bodySmoothed, 2) : bodySmoothed;
 
   const hasFace = frames.some((f) => Boolean(f.faceBlendshapes && Object.keys(f.faceBlendshapes).length > 0));
   const referenceScreenHip = computeReferenceScreenHip(frames);
@@ -1697,6 +1711,12 @@ def health():
 
 
 def smooth_temporal_cuda(arr: np.ndarray, passes: int = 3) -> np.ndarray:
+    # 3-frame median spike filter removes isolated depth pops before CUDA Gaussian passes
+    if arr.shape[0] >= 3:
+        despiked = arr.copy()
+        stacked = np.stack([arr[:-2], arr[1:-1], arr[2:]], axis=0)
+        despiked[1:-1] = np.median(stacked, axis=0)
+        arr = despiked
     t = torch.from_numpy(arr).float().to(DEVICE)
     kernel = torch.tensor([0.1, 0.2, 0.4, 0.2, 0.1], device=DEVICE).view(1, 1, 5)
     t_perm = t.permute(1, 2, 0).reshape(-1, 1, t.shape[0])

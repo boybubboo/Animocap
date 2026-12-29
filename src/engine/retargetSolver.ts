@@ -17,19 +17,35 @@ class OneEuroScalar {
   private prevX: number | null = null;
   private prevDx = 0;
 
-  public filter(x: number, dt: number, minCutoff: number, beta: number, dCutoff = 1.0): number {
+  public filter(
+    x: number,
+    dt: number,
+    minCutoff: number,
+    beta: number,
+    dCutoff = 1.0,
+    deadband = 0
+  ): number {
     if (this.prevX === null || dt <= 0) {
       this.prevX = x;
       this.prevDx = 0;
       return x;
     }
+    // C1-continuous quadratic soft deadband suppresses sub-pixel micro-tremor without stepping
+    let effectiveX = x;
+    if (deadband > 0) {
+      const err = Math.abs(x - this.prevX);
+      if (err < deadband) {
+        const t = err / deadband;
+        effectiveX = this.prevX + (x - this.prevX) * (t * t);
+      }
+    }
     const clampedDt = Math.max(1 / 240, Math.min(0.15, dt));
-    const dx = (x - this.prevX) / clampedDt;
+    const dx = (effectiveX - this.prevX) / clampedDt;
     const alphaD = this.alpha(clampedDt, dCutoff);
     const dxHat = alphaD * dx + (1 - alphaD) * this.prevDx;
     const cutoff = minCutoff + beta * Math.abs(dxHat);
     const alphaX = this.alpha(clampedDt, cutoff);
-    const xHat = alphaX * x + (1 - alphaX) * this.prevX;
+    const xHat = alphaX * effectiveX + (1 - alphaX) * this.prevX;
     this.prevX = xHat;
     this.prevDx = dxHat;
     return xHat;
@@ -51,11 +67,37 @@ class OneEuroVec3 {
   private fy = new OneEuroScalar();
   private fz = new OneEuroScalar();
 
-  public filter(target: THREE.Vector3, out: THREE.Vector3, dt: number, minCutoff: number, beta: number): THREE.Vector3 {
+  public filter(
+    target: THREE.Vector3,
+    out: THREE.Vector3,
+    dt: number,
+    minCutoff: number,
+    beta: number,
+    deadband = 0
+  ): THREE.Vector3 {
     out.set(
-      this.fx.filter(target.x, dt, minCutoff, beta),
-      this.fy.filter(target.y, dt, minCutoff, beta),
-      this.fz.filter(target.z, dt, minCutoff, beta)
+      this.fx.filter(target.x, dt, minCutoff, beta, 1.0, deadband),
+      this.fy.filter(target.y, dt, minCutoff, beta, 1.0, deadband),
+      this.fz.filter(target.z, dt, minCutoff, beta, 1.0, deadband)
+    );
+    return out;
+  }
+
+  public filterAnisotropic(
+    target: THREE.Vector3,
+    out: THREE.Vector3,
+    dt: number,
+    xyMinCutoff: number,
+    xyBeta: number,
+    zMinCutoff: number,
+    zBeta: number,
+    xyDeadband = 0,
+    zDeadband = 0
+  ): THREE.Vector3 {
+    out.set(
+      this.fx.filter(target.x, dt, xyMinCutoff, xyBeta, 1.0, xyDeadband),
+      this.fy.filter(target.y, dt, xyMinCutoff, xyBeta, 1.0, xyDeadband),
+      this.fz.filter(target.z, dt, zMinCutoff, zBeta, 1.0, zDeadband)
     );
     return out;
   }
@@ -313,6 +355,7 @@ export class HumanoidRetargetSolver {
   private rightSoleHeight = 0.08;
   private liveFloorY = 0;
   private headEulerFilter = new OneEuroVec3();
+  private scaleFilter = new OneEuroScalar();
   private leftFootPin: FootPinState = {
     locked: false,
     lockWeight: 0,
@@ -667,6 +710,7 @@ export class HumanoidRetargetSolver {
     for (const f of this.landmarkFilters) f.reset();
     this.rootOffsetFilter.reset();
     this.headEulerFilter.reset();
+    this.scaleFilter.reset();
     this.filteredRootOffset.set(0, 0, 0);
     this.pelvisPinOffsetX = 0;
     this.pelvisPinOffsetZ = 0;
@@ -965,32 +1009,6 @@ export class HumanoidRetargetSolver {
       }
     }
 
-    // Calibrated anti-jitter One-Euro filter (steady when still, crisp during fast gestures)
-    const minCutoff = THREE.MathUtils.lerp(2.6, 0.36, settings.smoothing);
-    const beta = THREE.MathUtils.lerp(0.9, 0.06, settings.smoothing);
-    const fingerMinCutoff = minCutoff * 0.65;
-    const fingerBeta = beta * 0.55;
-
-    for (let i = 0; i < 33; i++) {
-      const srcIdx = flipCompensate ? LR_SWAP_INDEX[i] : i;
-      const lm = worldLandmarks[srcIdx];
-      this.rawPoints[i].set(lm.x * mirrorSign, -lm.y, -lm.z);
-      const isFingerOrFootTip = (i >= 17 && i <= 22) || (i >= 29 && i <= 32);
-      if (dt > 0 && settings.smoothing > 0.01) {
-        this.landmarkFilters[i].filter(
-          this.rawPoints[i],
-          this.filteredPoints[i],
-          dt,
-          isFingerOrFootTip ? fingerMinCutoff : minCutoff,
-          isFingerOrFootTip ? fingerBeta : beta
-        );
-      } else {
-        this.filteredPoints[i].copy(this.rawPoints[i]);
-      }
-    }
-
-    const p = this.filteredPoints;
-
     const iLShoulder = settings.mirror ? 12 : 11;
     const iRShoulder = settings.mirror ? 11 : 12;
     const iLElbow = settings.mirror ? 14 : 13;
@@ -1015,6 +1033,157 @@ export class HumanoidRetargetSolver {
     const iREar = settings.mirror ? 7 : 8;
     const iLEye = settings.mirror ? 5 : 2;
     const iREye = settings.mirror ? 2 : 5;
+
+    // 0b. 2D-Locked 3D Skeleton Fusion!
+    // Video 2D landmarks (the dots & bones overlaid on the video) are pixel-accurate & rock-steady,
+    // whereas monocular 3D worldLandmarks have noisy Z-depth & drifting X/Y.
+    // Fusing pixel-accurate 2D (X, Y) with heavily damped, bone-length-constrained 3D Z makes the
+    // 3D mannequin match the video overlay cleanly while eliminating whole-body monocular jitter.
+    const screenAspect = referenceScreenHip?.aspect ?? 16 / 9;
+    const scrLms = frame.landmarks && frame.landmarks.length >= 33 ? frame.landmarks : null;
+    const getScr = (idx: number) => scrLms![flipCompensate ? LR_SWAP_INDEX[idx] : idx];
+
+    let isTrueScreen2D = false;
+    let sMidHipX = 0.5;
+    let sMidHipY = 0.5;
+    let curScrTorsoH = referenceScreenHip?.torsoHeight ?? 0.28;
+    let metersPerScreenUnit = 1.7;
+
+    if (scrLms) {
+      const sLH = getScr(iLHip);
+      const sRH = getScr(iRHip);
+      const sLS = getScr(iLShoulder);
+      const sRS = getScr(iRShoulder);
+      sMidHipX = (sLH.x + sRH.x) * 0.5;
+      sMidHipY = (sLH.y + sRH.y) * 0.5;
+      const measuredT = Math.hypot(
+        ((sLS.x + sRS.x) * 0.5 - sMidHipX) * screenAspect,
+        (sLS.y + sRS.y) * 0.5 - sMidHipY
+      );
+      if (measuredT > 0.05) curScrTorsoH = measuredT;
+
+      // True normalized 2D image landmarks sit near [0..1] (unlike hip-centered metric worldLandmarks near 0,0)
+      isTrueScreen2D =
+        Math.hypot(sMidHipX, sMidHipY) > 0.12 &&
+        sMidHipX > -0.35 &&
+        sMidHipX < 1.35 &&
+        sMidHipY > -0.35 &&
+        sMidHipY < 1.35 &&
+        curScrTorsoH > 0.05;
+
+      if (isTrueScreen2D) {
+        const targetTorsoScale = referenceScreenHip
+          ? Math.max(referenceScreenHip.torsoHeight * 0.88, curScrTorsoH)
+          : curScrTorsoH;
+        const smoothTorsoScale =
+          dt > 0 ? this.scaleFilter.filter(targetTorsoScale, dt, 0.8, 0.15) : targetTorsoScale;
+        metersPerScreenUnit = 0.48 / Math.max(0.08, smoothTorsoScale);
+      }
+    }
+
+    const wLHipRaw = worldLandmarks[flipCompensate ? LR_SWAP_INDEX[iLHip] : iLHip];
+    const wRHipRaw = worldLandmarks[flipCompensate ? LR_SWAP_INDEX[iRHip] : iRHip];
+    const wMidHipZ = (wLHipRaw.z + wRHipRaw.z) * 0.5;
+
+    // Anisotropic anti-jitter One-Euro filters:
+    //  - X/Y stay crisp to match the pixel-accurate 2D video silhouette
+    //  - Z (depth) uses 2.4x heavier low-pass + wider soft deadband to crush monocular depth noise
+    const xyMinCutoff = THREE.MathUtils.lerp(2.4, 0.42, settings.smoothing);
+    const xyBeta = THREE.MathUtils.lerp(0.95, 0.1, settings.smoothing);
+    const zMinCutoff = xyMinCutoff * 0.42;
+    const zBeta = xyBeta * 0.28;
+    const xyDeadband = THREE.MathUtils.lerp(0.002, 0.011, settings.smoothing);
+    const zDeadband = THREE.MathUtils.lerp(0.008, 0.032, settings.smoothing);
+
+    for (let i = 0; i < 33; i++) {
+      const srcIdx = flipCompensate ? LR_SWAP_INDEX[i] : i;
+      const wLm = worldLandmarks[srcIdx];
+      const wx = wLm.x * mirrorSign;
+      const wy = -wLm.y;
+      const wz = -(wLm.z - wMidHipZ);
+
+      let rx = wx;
+      let ry = wy;
+      if (isTrueScreen2D) {
+        const sLm = scrLms![srcIdx];
+        const vis2d = sLm.visibility ?? 1;
+        const x2d = (sLm.x - sMidHipX) * screenAspect * metersPerScreenUnit * mirrorSign;
+        const y2d = -(sLm.y - sMidHipY) * metersPerScreenUnit;
+        // Trust pixel-accurate 2D landmarks strongly whenever visible (92% 2D / 8% 3D)
+        const w2d = THREE.MathUtils.smoothstep(vis2d, 0.18, 0.52) * 0.92;
+        rx = THREE.MathUtils.lerp(wx, x2d, w2d);
+        ry = THREE.MathUtils.lerp(wy, y2d, w2d);
+      }
+
+      this.rawPoints[i].set(rx, ry, wz);
+      const isFingerOrFootTip = (i >= 17 && i <= 22) || (i >= 29 && i <= 32);
+      if (dt > 0 && settings.smoothing > 0.01) {
+        const mult = isFingerOrFootTip ? 0.65 : 1.0;
+        this.landmarkFilters[i].filterAnisotropic(
+          this.rawPoints[i],
+          this.filteredPoints[i],
+          dt,
+          xyMinCutoff * mult,
+          xyBeta * mult,
+          zMinCutoff * mult,
+          zBeta * mult,
+          xyDeadband,
+          zDeadband
+        );
+      } else {
+        this.filteredPoints[i].copy(this.rawPoints[i]);
+      }
+    }
+
+    const p = this.filteredPoints;
+
+    // 0c. Kinematic Bone-Length Z-Consistency & Frontal Yaw Guard (when 2D-locked)
+    // Eliminates monocular Z depth spikes that otherwise twist pelvis, chest, arms & knees wildly!
+    if (isTrueScreen2D) {
+      // Guard Pelvis & Shoulder lateral Z against frontal width (kills standing yaw tremor while keeping 360° spins!)
+      const clampPairZ = (idxA: number, idxB: number, refWidth: number, floorZ: number) => {
+        const pa = p[idxA];
+        const pb = p[idxB];
+        const w2d = Math.hypot(pa.x - pb.x, pa.y - pb.y);
+        const dzMax = Math.max(
+          floorZ,
+          Math.sqrt(Math.max(0, refWidth * refWidth - Math.min(w2d, refWidth) ** 2))
+        );
+        const dz = pa.z - pb.z;
+        const clamped = THREE.MathUtils.clamp(dz, -dzMax, dzMax);
+        const targetDz = THREE.MathUtils.lerp(dz, clamped, 0.85);
+        const midZ = (pa.z + pb.z) * 0.5;
+        pa.z = midZ + targetDz * 0.5;
+        pb.z = midZ - targetDz * 0.5;
+      };
+      clampPairZ(iLHip, iRHip, 0.23, 0.045);
+      clampPairZ(iLShoulder, iRShoulder, 0.36, 0.065);
+
+      // Hierarchical segment Z clamp: keeps limbs consistent with 2D silhouette length
+      const enforceLimbZ = (parentIdx: number, childIdx: number, refLen: number, downstream: number[]) => {
+        const pa = p[parentIdx];
+        const pb = p[childIdx];
+        const len2d = Math.hypot(pb.x - pa.x, pb.y - pa.y);
+        const dzMax = Math.sqrt(Math.max(0.0025, refLen * refLen - Math.min(len2d, refLen * 0.98) ** 2));
+        const dz = pb.z - pa.z;
+        const clamped = THREE.MathUtils.clamp(dz, -dzMax * 1.08, dzMax * 1.08);
+        const shiftZ = (clamped - dz) * 0.82;
+        pb.z += shiftZ;
+        for (let k = 0; k < downstream.length; k++) {
+          p[downstream[k]].z += shiftZ;
+        }
+      };
+
+      enforceLimbZ(iLShoulder, iLElbow, 0.29, [iLWrist, iLIndex, iLPinky]);
+      enforceLimbZ(iLElbow, iLWrist, 0.26, [iLIndex, iLPinky]);
+      enforceLimbZ(iRShoulder, iRElbow, 0.29, [iRWrist, iRIndex, iRPinky]);
+      enforceLimbZ(iRElbow, iRWrist, 0.26, [iRIndex, iRPinky]);
+
+      enforceLimbZ(iLHip, iLKnee, 0.43, [iLAnkle, iLHeel, iLFoot]);
+      enforceLimbZ(iLKnee, iLAnkle, 0.41, [iLHeel, iLFoot]);
+      enforceLimbZ(iRHip, iRKnee, 0.43, [iRAnkle, iRHeel, iRFoot]);
+      enforceLimbZ(iRKnee, iRAnkle, 0.41, [iRHeel, iRFoot]);
+    }
 
     const midHip = _vA.copy(p[iLHip]).add(p[iRHip]).multiplyScalar(0.5);
     const midShoulder = _vB.copy(p[iLShoulder]).add(p[iRShoulder]).multiplyScalar(0.5);
@@ -1164,24 +1333,6 @@ export class HumanoidRetargetSolver {
 
     _mBasis.makeBasis(_vChestX, _vChestY, _vChestZ);
     _qChestBasis.setFromRotationMatrix(_mBasis);
-
-    const screenAspect = referenceScreenHip?.aspect ?? 16 / 9;
-    const scrLms = frame.landmarks && frame.landmarks.length >= 33 ? frame.landmarks : null;
-    const getScr = (idx: number) => scrLms![flipCompensate ? LR_SWAP_INDEX[idx] : idx];
-
-    // Estimate 2D screen torso scale once for head, hand, and foot 2D contact calculations
-    let curScrTorsoH = referenceScreenHip?.torsoHeight ?? 0.28;
-    if (scrLms) {
-      const sLSh = getScr(iLShoulder);
-      const sRSh = getScr(iRShoulder);
-      const sLHip = getScr(iLHip);
-      const sRHip = getScr(iRHip);
-      const measuredT = Math.hypot(
-        ((sLSh.x + sRSh.x) * 0.5 - (sLHip.x + sRHip.x) * 0.5) * screenAspect,
-        (sLSh.y + sRSh.y) * 0.5 - (sLHip.y + sRHip.y) * 0.5
-      );
-      if (measuredT > 0.05) curScrTorsoH = measuredT;
-    }
 
     if (headOccludedBack) {
       // Face is turned away from camera — align head/neck smoothly with chest heading
@@ -1347,9 +1498,6 @@ export class HumanoidRetargetSolver {
       p[iLPinky],
       worldLandmarks[flipCompensate ? LR_SWAP_INDEX[iLIndex] : iLIndex]?.visibility ?? 0.5,
       worldLandmarks[flipCompensate ? LR_SWAP_INDEX[iLPinky] : iLPinky]?.visibility ?? 0.5,
-      scrLms ? getScr(iLWrist) : null,
-      curScrTorsoH,
-      screenAspect,
       armOffsetRad,
       settings,
       dt
@@ -1367,9 +1515,6 @@ export class HumanoidRetargetSolver {
       p[iRPinky],
       worldLandmarks[flipCompensate ? LR_SWAP_INDEX[iRIndex] : iRIndex]?.visibility ?? 0.5,
       worldLandmarks[flipCompensate ? LR_SWAP_INDEX[iRPinky] : iRPinky]?.visibility ?? 0.5,
-      scrLms ? getScr(iRWrist) : null,
-      curScrTorsoH,
-      screenAspect,
       -armOffsetRad,
       settings,
       dt
@@ -1401,12 +1546,10 @@ export class HumanoidRetargetSolver {
       dt
     );
 
-    // 7. Zero-Float Floor Contact Grounding + 2D-Verified Dual-Foot Pinning & Reach-Guaranteed 2-Bone Leg IK
+    // 7. Stateless Single-Pass Zero-Bounce Floor Grounding + Dual-Foot Pinning & Smooth 2-Bone Leg IK
     if (hipsCal) {
       const invScale = this.rootScale > 0 ? 1 / this.rootScale : 1;
       if (settings.footLock) {
-        this.root.updateMatrixWorld(true);
-
         const lFoot = this.calibrated.leftFoot;
         const rFoot = this.calibrated.rightFoot;
         const lFootClearance = this.leftSoleHeight;
@@ -1420,7 +1563,7 @@ export class HumanoidRetargetSolver {
         let rScrFootX = 0;
         let refFloorY = referenceScreenHip?.floorY ?? 0;
 
-        if (scrLms) {
+        if (isTrueScreen2D && scrLms) {
           const sLA = getScr(iLAnkle);
           const sLH = getScr(iLHeel);
           const sLT = getScr(iLFoot);
@@ -1443,17 +1586,20 @@ export class HumanoidRetargetSolver {
           }
         }
 
-        // Only apply airborne jumpLift when BOTH feet genuinely rise well above the 2D standing floor line!
+        // Only apply airborne jumpLift when BOTH feet genuinely rise well above the 2D standing floor line
         let jumpLift = 0;
         if (torsoUprightness > 0.58 && has2dFeet && refFloorY > 0.05) {
           const lowestFootY = Math.max(lScrFootY, rScrFootY);
           const airborneScr = (refFloorY - lowestFootY) / Math.max(0.08, curScrTorsoH);
-          if (airborneScr > 0.26) {
-            jumpLift = THREE.MathUtils.clamp((airborneScr - 0.26) * 0.48, 0, 0.75);
+          if (airborneScr > 0.28) {
+            jumpLift = THREE.MathUtils.clamp((airborneScr - 0.28) * 0.48, 0, 0.75);
           }
         }
 
-        // Scan lowest surface contact point using EXACT calibrated sole heights for feet
+        // CRITICAL: Measure lowest body contact from STATELESS restLocalPos.y so previous-frame IK drops NEVER cause vertical pogo-stick oscillation!
+        hipsCal.bone.position.y = hipsCal.restLocalPos.y;
+        this.root.updateMatrixWorld(true);
+
         let minBodySurfaceY = Infinity;
         if (torsoUprightness > 0.55 && lFoot && rFoot) {
           lFoot.bone.getWorldPosition(_vA);
@@ -1481,15 +1627,13 @@ export class HumanoidRetargetSolver {
           ? -minBodySurfaceY + jumpLift * settings.rootMotionScale
           : 0;
 
-        // Ground pelvis Y decisively so the lowest planted foot sits 100% flush on y = 0
-        const targetLocalY = hipsCal.bone.position.y + floorDeltaY * invScale;
-        const dampAlpha = dt > 0 ? 1 - Math.exp(-32 * dt) : 1;
-        this.prevPelvisY = THREE.MathUtils.lerp(this.prevPelvisY, targetLocalY, dampAlpha);
-        hipsCal.bone.position.y = this.prevPelvisY;
+        // Clean baseline grounded pelvis Y (stateless)
+        const baseGroundedLocalY = hipsCal.restLocalPos.y + floorDeltaY * invScale;
+        hipsCal.bone.position.y = baseGroundedLocalY;
         hipsCal.bone.updateMatrixWorld(true);
 
-        // Update 2D-verified persistent stance-foot pins when upright/crouching
         const canPinFeet = torsoUprightness > 0.55 && jumpLift < 0.02;
+        let desiredLocalY = baseGroundedLocalY;
 
         if (lFoot && rFoot && dt > 0) {
           lFoot.bone.getWorldPosition(_vA);
@@ -1524,7 +1668,7 @@ export class HumanoidRetargetSolver {
             screenAspect
           );
 
-          // Stage A: Couple pelvis X/Z gently toward active locked foot anchor(s) so macro drift doesn't pull legs out of reach
+          // Stage A: Smoothly couple pelvis X/Z toward active locked foot anchor(s)
           let corrX = 0;
           let corrZ = 0;
           let weightSum = 0;
@@ -1540,11 +1684,11 @@ export class HumanoidRetargetSolver {
           }
 
           if (weightSum > 0.05) {
-            const avgCorrX = THREE.MathUtils.clamp(corrX / weightSum, -0.38, 0.38);
-            const avgCorrZ = THREE.MathUtils.clamp(corrZ / weightSum, -0.38, 0.38);
-            const pinAlpha = 1 - Math.exp(-18 * dt);
-            this.pelvisPinOffsetX = THREE.MathUtils.clamp(this.pelvisPinOffsetX + avgCorrX * pinAlpha, -0.75, 0.75);
-            this.pelvisPinOffsetZ = THREE.MathUtils.clamp(this.pelvisPinOffsetZ + avgCorrZ * pinAlpha, -0.75, 0.75);
+            const avgCorrX = THREE.MathUtils.clamp(corrX / weightSum, -0.35, 0.35);
+            const avgCorrZ = THREE.MathUtils.clamp(corrZ / weightSum, -0.35, 0.35);
+            const pinAlpha = 1 - Math.exp(-12 * dt);
+            this.pelvisPinOffsetX = THREE.MathUtils.clamp(this.pelvisPinOffsetX + avgCorrX * pinAlpha, -0.7, 0.7);
+            this.pelvisPinOffsetZ = THREE.MathUtils.clamp(this.pelvisPinOffsetZ + avgCorrZ * pinAlpha, -0.7, 0.7);
           } else {
             const decay = Math.exp(-4.5 * dt);
             this.pelvisPinOffsetX *= decay;
@@ -1557,20 +1701,24 @@ export class HumanoidRetargetSolver {
             hipsCal.restLocalPos.z + (this.filteredRootOffset.z * settings.rootMotionScale + this.pelvisPinOffsetZ) * invScale;
           hipsCal.bone.updateMatrixWorld(true);
 
-          // Stage A2: Dual-Foot Reach Guarantee!
-          // If one monocular leg guessed shorter/higher, lower pelvis just enough so BOTH planted feet reach y = 0 cleanly!
+          // Stage A2: Compute dual-foot reach deficit BEFORE damping pelvis Y (single-pass, zero bounce!)
           const reachDeficit = Math.max(
             this.computeLegReachDeficit('leftUpperLeg', 'leftLowerLeg', 'leftFoot', this.leftFootPin),
             this.computeLegReachDeficit('rightUpperLeg', 'rightLowerLeg', 'rightFoot', this.rightFootPin)
           );
           if (reachDeficit > 0.002) {
-            const drop = Math.min(0.24, reachDeficit + 0.012);
-            hipsCal.bone.position.y -= drop * invScale;
-            this.prevPelvisY = hipsCal.bone.position.y;
-            hipsCal.bone.updateMatrixWorld(true);
+            desiredLocalY = baseGroundedLocalY - Math.min(0.22, reachDeficit + 0.008) * invScale;
           }
+        }
 
-          // Stage B: Exact Analytic 2-Bone Leg IK pins BOTH planted feet to their exact world (X, soleHeight, Z) spot!
+        // Apply ONE single smooth damper to pelvis Y (completely eliminates 60 FPS vertical shaking!)
+        const dampAlpha = dt > 0 ? 1 - Math.exp(-16 * dt) : 1;
+        this.prevPelvisY = THREE.MathUtils.lerp(this.prevPelvisY, desiredLocalY, dampAlpha);
+        hipsCal.bone.position.y = this.prevPelvisY;
+        hipsCal.bone.updateMatrixWorld(true);
+
+        // Stage B: Exact Analytic 2-Bone Leg IK pins BOTH planted feet cleanly to y = 0
+        if (lFoot && rFoot && dt > 0) {
           if (this.leftFootPin.lockWeight > 0.01) {
             this.solveTwoBoneLegIK(
               'leftUpperLeg',
@@ -1925,9 +2073,6 @@ export class HumanoidRetargetSolver {
     pinkyPt: THREE.Vector3,
     indexVis: number,
     pinkyVis: number,
-    scrWrist: PoseLandmark3D | null,
-    torsoH: number,
-    aspect: number,
     zOffsetRad: number,
     settings: SolverSettings,
     dt: number
@@ -1996,51 +2141,10 @@ export class HumanoidRetargetSolver {
       }
     }
 
-    // 3. 2D-Velocity Stationary Hand Lock (2-Bone Arm IK eliminates 55cm forearm lever-arm wobble when hands hold steady!)
+    // 3. Hand / Wrist: anatomically clamped alignment to forearm (max ~52° flex, smooth, never flips or snaps!)
     const handCal = this.calibrated[handId];
-    if (upperCal && lowerCal && handCal && dt > 0 && scrWrist && (scrWrist.visibility ?? 1) > 0.35) {
-      handCal.bone.getWorldPosition(_vIkAnkle);
-      let scrSpeed = 0;
-      if (handPin.hasPrevScr && dt > 0.001) {
-        const distScr = Math.hypot((scrWrist.x - handPin.prevScrX) * aspect, scrWrist.y - handPin.prevScrY);
-        scrSpeed = distScr / (Math.max(0.08, torsoH) * dt);
-      }
-      handPin.prevScrX = scrWrist.x;
-      handPin.prevScrY = scrWrist.y;
-      handPin.hasPrevScr = true;
-
-      if (!handPin.locked) {
-        if (scrSpeed < 0.32) {
-          handPin.locked = true;
-          handPin.anchorPos.copy(_vIkAnkle);
-        }
-      } else {
-        const drift3d = _vIkAnkle.distanceTo(handPin.anchorPos);
-        if (scrSpeed > 0.52 || drift3d > 0.16) {
-          handPin.locked = false;
-        } else {
-          // Very gently let anchor track slow intentional drift while filtering out all high-freq jitter
-          handPin.anchorPos.lerp(_vIkAnkle, 1 - Math.exp(-1.2 * dt));
-        }
-      }
-
-      const targetW = handPin.locked ? 0.85 : 0;
-      const wRate = handPin.locked ? 12 : 24;
-      handPin.lockWeight = THREE.MathUtils.lerp(handPin.lockWeight, targetW, 1 - Math.exp(-wRate * dt));
-      if (handPin.lockWeight < 0.01) handPin.lockWeight = 0;
-
-      if (handPin.lockWeight > 0.01) {
-        this.solveTwoBoneArmIK(upperId, lowerId, handId, handPin.anchorPos, handPin.lockWeight);
-      }
-    } else {
-      handPin.locked = false;
-      handPin.lockWeight = 0;
-      handPin.hasPrevScr = false;
-    }
-
-    // 4. Hand / Wrist: anatomically clamped alignment to forearm (max ~52° flex, extra smooth, never flips!)
     if (handCal) {
-      const handSmooth = Math.min(0.95, settings.smoothing + 0.2);
+      const handSmooth = Math.min(0.95, settings.smoothing + 0.22);
       _vNextDir.copy(wristPt).sub(elbowPt);
       if (_vNextDir.lengthSq() > 1e-6) _vNextDir.normalize();
 
@@ -2065,93 +2169,6 @@ export class HumanoidRetargetSolver {
         // Occluded fingers: align hand cleanly along forearm axis
         this.solveSwingOnlyBone(handId, handCal, _vNextDir, dt, handSmooth, 0.7);
       }
-    }
-  }
-
-  /**
-   * Gentle Analytic 2-Bone Arm IK for Stationary Hand Locking.
-   * Preserves the actor's natural elbow bend plane while eliminating wrist wobble when hands hold steady.
-   */
-  private solveTwoBoneArmIK(
-    upperId: CanonicalBoneId,
-    lowerId: CanonicalBoneId,
-    handId: CanonicalBoneId,
-    anchorPos: THREE.Vector3,
-    weight: number
-  ) {
-    const upperCal = this.calibrated[upperId];
-    const lowerCal = this.calibrated[lowerId];
-    const handCal = this.calibrated[handId];
-    if (!upperCal || !lowerCal || !handCal) return;
-
-    upperCal.bone.getWorldPosition(_vIkHip);
-    lowerCal.bone.getWorldPosition(_vIkKnee);
-    handCal.bone.getWorldPosition(_vIkAnkle);
-
-    const len1 = _vIkHip.distanceTo(_vIkKnee);
-    const len2 = _vIkKnee.distanceTo(_vIkAnkle);
-    if (len1 < 0.05 || len2 < 0.05) return;
-
-    _vIkTarget.lerpVectors(_vIkAnkle, anchorPos, weight);
-    _vIkDir.copy(_vIkTarget).sub(_vIkHip);
-    const rawDist = _vIkDir.length();
-    if (rawDist < 1e-4) return;
-    _vIkDir.divideScalar(rawDist);
-
-    const minDist = Math.abs(len1 - len2) + 0.03;
-    const maxDist = (len1 + len2) * 0.992;
-    const d = THREE.MathUtils.clamp(rawDist, minDist, maxDist);
-
-    // Keep elbow in its current natural FK bend direction
-    _vIkBend.copy(_vIkKnee).sub(_vIkHip);
-    _vIkBend.addScaledVector(_vIkDir, -_vIkBend.dot(_vIkDir));
-    if (_vIkBend.lengthSq() < 1e-4) {
-      _vIkBend.copy(_vChestZ).negate().addScaledVector(_vIkDir, _vChestZ.dot(_vIkDir));
-      if (_vIkBend.lengthSq() < 1e-4) _vIkBend.set(0, -1, 0);
-    }
-    _vIkBend.normalize();
-
-    const cosAlpha = THREE.MathUtils.clamp((len1 * len1 + d * d - len2 * len2) / (2 * len1 * d), -1, 1);
-    const sinAlpha = Math.sqrt(Math.max(0, 1 - cosAlpha * cosAlpha));
-    _vIkNewKnee
-      .copy(_vIkHip)
-      .addScaledVector(_vIkDir, len1 * cosAlpha)
-      .addScaledVector(_vIkBend, len1 * sinAlpha);
-
-    // Rotate upper arm toward IK elbow
-    _vIkCurDir.copy(_vIkKnee).sub(_vIkHip).normalize();
-    _vIkNewDir.copy(_vIkNewKnee).sub(_vIkHip).normalize();
-    safeSetFromUnitVectors(_vIkCurDir, _vIkNewDir, _vChestZ, _qDelta);
-    upperCal.bone.getWorldQuaternion(_qIkCurWorld);
-    _qWorldTarget.copy(_qDelta).multiply(_qIkCurWorld);
-    if (upperCal.bone.parent) {
-      upperCal.bone.parent.getWorldQuaternion(_qParentWorld);
-      _qParentInv.copy(_qParentWorld).invert();
-      upperCal.bone.quaternion.copy(_qParentInv).multiply(_qWorldTarget);
-    } else {
-      upperCal.bone.quaternion.copy(_qWorldTarget);
-    }
-    upperCal.bone.updateMatrixWorld(true);
-
-    // Rotate forearm toward IK wrist anchor
-    lowerCal.bone.getWorldPosition(_vIkKnee);
-    handCal.bone.getWorldPosition(_vIkAnkle);
-    _vIkCurDir.copy(_vIkAnkle).sub(_vIkKnee);
-    _vIkNewDir.copy(_vIkTarget).sub(_vIkKnee);
-    if (_vIkCurDir.lengthSq() > 1e-6 && _vIkNewDir.lengthSq() > 1e-6) {
-      _vIkCurDir.normalize();
-      _vIkNewDir.normalize();
-      safeSetFromUnitVectors(_vIkCurDir, _vIkNewDir, _vChestZ, _qDelta);
-      lowerCal.bone.getWorldQuaternion(_qIkCurWorld);
-      _qWorldTarget.copy(_qDelta).multiply(_qIkCurWorld);
-      if (lowerCal.bone.parent) {
-        lowerCal.bone.parent.getWorldQuaternion(_qParentWorld);
-        _qParentInv.copy(_qParentWorld).invert();
-        lowerCal.bone.quaternion.copy(_qParentInv).multiply(_qWorldTarget);
-      } else {
-        lowerCal.bone.quaternion.copy(_qWorldTarget);
-      }
-      lowerCal.bone.updateMatrixWorld(true);
     }
   }
 
@@ -2318,11 +2335,11 @@ export class HumanoidRetargetSolver {
         prev = localTarget.clone();
         this.smoothedQuats[boneId] = prev;
       } else {
-        // Adaptive angular velocity damping: ultra-steady on micro-jitter (< 1.5°), responsive on real swings
+        // Adaptive angular velocity damping: ultra-steady on micro-jitter (< 3°), crisp on intentional moves
         const angDiff = prev.angleTo(localTarget);
-        const microSuppress = THREE.MathUtils.smoothstep(angDiff, 0.004, 0.045);
-        const baseLambda = THREE.MathUtils.lerp(26, 6.5, smoothing);
-        const lambda = baseLambda * (0.35 + 0.65 * microSuppress);
+        const microSuppress = THREE.MathUtils.smoothstep(angDiff, 0.006, 0.055);
+        const baseLambda = THREE.MathUtils.lerp(22, 4.5, smoothing);
+        const lambda = baseLambda * (0.24 + 0.76 * microSuppress);
         const alpha = 1 - Math.exp(-lambda * dt);
         prev.slerp(localTarget, alpha);
       }
