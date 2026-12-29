@@ -121,17 +121,19 @@ export type ModelQualityTier = 'lite' | 'full' | 'heavy' | 'cuda-full';
 export type CompareMode = 'off' | 'side-by-side' | 'ghost';
 
 export interface BoneOffsetConfig {
-  pitchDeg: number; // -60 to +60 local X offset
-  yawDeg: number; // -60 to +60 local Y offset
-  rollDeg: number; // -60 to +60 local Z offset
+  pitchDeg: number; // -180 to +180 local X offset
+  yawDeg: number; // -180 to +180 local Y offset
+  rollDeg: number; // -180 to +180 local Z offset
   gain: number; // 0 to 1.5 motion multiplier (0 = locked/rigid, 1 = 100% capture)
   locked: boolean; // When true, freezes bone at rest pose + manual Euler offset
 }
 
 export interface RigStructureOffsets {
-  armSpreadDeg: number; // -30 to +30 shoulder/arm clearance from torso
-  legSpreadDeg: number; // -20 to +20 hip/stance width adjustment
-  spinePitchDeg: number; // -25 to +25 upright posture / camera tilt lean correction
+  armSpreadDeg: number; // -60 to +60 shoulder/arm outward clearance from torso
+  armForwardDeg: number; // -45 to +90 forward arm plane shift in front of chest
+  torsoClearanceCm: number; // 0 to 30 automatic chest/torso anti-clipping shield radius (cm)
+  legSpreadDeg: number; // -40 to +40 hip/stance width adjustment
+  spinePitchDeg: number; // -45 to +45 upright posture / camera tilt lean correction
   floorOffsetCm: number; // -15 to +15 vertical sole contact height fine-tune (cm)
   depthGain: number; // 0 to 1.5 monocular 3D Z depth intensity multiplier
 }
@@ -151,6 +153,8 @@ export interface StillPoseCalibration {
 
 export const DEFAULT_RIG_STRUCTURE: RigStructureOffsets = {
   armSpreadDeg: 0,
+  armForwardDeg: 0,
+  torsoClearanceCm: 10,
   legSpreadDeg: 0,
   spinePitchDeg: 0,
   floorOffsetCm: 0,

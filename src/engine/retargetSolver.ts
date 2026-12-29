@@ -254,6 +254,18 @@ const _eCal = new THREE.Euler(0, 0, 0, 'YXZ');
 const _eBoneOffset = new THREE.Euler(0, 0, 0, 'YXZ');
 const _vHeadRaw = new THREE.Vector3();
 const _vHeadFiltered = new THREE.Vector3();
+const _vArmElbow = new THREE.Vector3();
+const _vArmWrist = new THREE.Vector3();
+const _vArmIndex = new THREE.Vector3();
+const _vArmPinky = new THREE.Vector3();
+const _vArmRel = new THREE.Vector3();
+const _vArmDelta = new THREE.Vector3();
+const _qArmFwd = new THREE.Quaternion();
+const _qUpperOff = new THREE.Quaternion();
+const _qUpperWorld = new THREE.Quaternion();
+const _qUpperWorldInv = new THREE.Quaternion();
+const _qUpperCarry = new THREE.Quaternion();
+const _eUpperOff = new THREE.Euler(0, 0, 0, 'YXZ');
 const _worldForward = new THREE.Vector3(0, 0, 1);
 const _worldBack = new THREE.Vector3(0, 0, -1);
 const _worldUp = new THREE.Vector3(0, 1, 0);
@@ -1088,6 +1100,7 @@ export class HumanoidRetargetSolver {
     this.activeBoneOffsets = settings.boneOffsets || {};
     const rigStruct = settings.rigStructure;
     const armRad = THREE.MathUtils.degToRad((settings.armOffsetDeg || 0) + (rigStruct?.armSpreadDeg || 0));
+    const armFwdRad = THREE.MathUtils.degToRad(rigStruct?.armForwardDeg || 0);
     const legRad = THREE.MathUtils.degToRad(rigStruct?.legSpreadDeg || 0);
     const spineRad = THREE.MathUtils.degToRad(rigStruct?.spinePitchDeg || 0);
     const floorShiftM = (rigStruct?.floorOffsetCm || 0) * 0.01;
@@ -1123,10 +1136,18 @@ export class HumanoidRetargetSolver {
         _qDelta.setFromAxisAngle(_vHipsX.set(1, 0, 0), spineRad * 0.45);
       } else if (id === 'chest' && Math.abs(spineRad) > 1e-4) {
         _qDelta.setFromAxisAngle(_vHipsX.set(1, 0, 0), spineRad * 0.55);
-      } else if (id === 'leftUpperArm' && Math.abs(armRad) > 1e-4) {
-        _qDelta.setFromAxisAngle(_worldForward, armRad);
-      } else if (id === 'rightUpperArm' && Math.abs(armRad) > 1e-4) {
-        _qDelta.setFromAxisAngle(_worldForward, -armRad);
+      } else if (id === 'leftUpperArm') {
+        if (Math.abs(armRad) > 1e-4) _qDelta.setFromAxisAngle(_worldForward, armRad);
+        if (Math.abs(armFwdRad) > 1e-4) {
+          _qArmFwd.setFromAxisAngle(_vHipsX.set(1, 0, 0), -armFwdRad);
+          _qDelta.premultiply(_qArmFwd);
+        }
+      } else if (id === 'rightUpperArm') {
+        if (Math.abs(armRad) > 1e-4) _qDelta.setFromAxisAngle(_worldForward, -armRad);
+        if (Math.abs(armFwdRad) > 1e-4) {
+          _qArmFwd.setFromAxisAngle(_vHipsX.set(1, 0, 0), -armFwdRad);
+          _qDelta.premultiply(_qArmFwd);
+        }
       } else if (id === 'leftUpperLeg' && Math.abs(legRad) > 1e-4) {
         _qDelta.setFromAxisAngle(_worldForward, legRad);
       } else if (id === 'rightUpperLeg' && Math.abs(legRad) > 1e-4) {
@@ -1736,17 +1757,30 @@ export class HumanoidRetargetSolver {
       }
     }
 
-    // 6. Anatomically Clamped Swing-Twist Limbs + Rig Structure Clearance Offsets
+    // 6. Anatomically Clamped Swing-Twist Limbs + Arm Forward Bias + Torso Clearance Shield
     const armOffsetRad = THREE.MathUtils.degToRad(
       (settings.armOffsetDeg || 0) + (settings.rigStructure?.armSpreadDeg || 0)
     );
+    const armForwardRad = THREE.MathUtils.degToRad(settings.rigStructure?.armForwardDeg || 0);
+    const torsoClearanceM = THREE.MathUtils.clamp((settings.rigStructure?.torsoClearanceCm ?? 10) * 0.01, 0, 0.35);
     const legSpreadRad = THREE.MathUtils.degToRad(settings.rigStructure?.legSpreadDeg || 0);
+    const shoulderWidth = Math.max(0.24, p[iLShoulder].distanceTo(p[iRShoulder]));
+    const torsoLen = Math.max(0.32, midShoulder.distanceTo(midHip));
+
+    // Detect if both wrists are simultaneously crossing in front of the torso so we stagger them slightly
+    const lWristLat = _vArmRel.copy(p[iLWrist]).sub(midHip).dot(_vChestX);
+    const rWristLat = _vArmRel.copy(p[iRWrist]).sub(midHip).dot(_vChestX);
+    const bothCrossed = lWristLat < shoulderWidth * 0.15 && rWristLat > -shoulderWidth * 0.15;
 
     this.solveArmChain(
       'leftUpperArm',
       'leftLowerArm',
       'leftHand',
       this.leftHandPin,
+      1,
+      midHip,
+      torsoLen,
+      shoulderWidth,
       p[iLShoulder],
       p[iLElbow],
       p[iLWrist],
@@ -1755,6 +1789,9 @@ export class HumanoidRetargetSolver {
       worldLandmarks[flipCompensate ? LR_SWAP_INDEX[iLIndex] : iLIndex]?.visibility ?? 0.5,
       worldLandmarks[flipCompensate ? LR_SWAP_INDEX[iLPinky] : iLPinky]?.visibility ?? 0.5,
       armOffsetRad,
+      armForwardRad,
+      torsoClearanceM,
+      bothCrossed ? 0.024 : 0,
       settings,
       dt
     );
@@ -1764,6 +1801,10 @@ export class HumanoidRetargetSolver {
       'rightLowerArm',
       'rightHand',
       this.rightHandPin,
+      -1,
+      midHip,
+      torsoLen,
+      shoulderWidth,
       p[iRShoulder],
       p[iRElbow],
       p[iRWrist],
@@ -1772,6 +1813,9 @@ export class HumanoidRetargetSolver {
       worldLandmarks[flipCompensate ? LR_SWAP_INDEX[iRIndex] : iRIndex]?.visibility ?? 0.5,
       worldLandmarks[flipCompensate ? LR_SWAP_INDEX[iRPinky] : iRPinky]?.visibility ?? 0.5,
       -armOffsetRad,
+      armForwardRad,
+      torsoClearanceM,
+      0,
       settings,
       dt
     );
@@ -2326,24 +2370,166 @@ export class HumanoidRetargetSolver {
     cal.bone.updateMatrixWorld(true);
   }
 
+  private applyTorsoClearanceToArm(
+    side: 1 | -1,
+    midHip: THREE.Vector3,
+    torsoLen: number,
+    shoulderWidth: number,
+    shoulderPt: THREE.Vector3,
+    elbowOut: THREE.Vector3,
+    wristOut: THREE.Vector3,
+    indexOut: THREE.Vector3,
+    pinkyOut: THREE.Vector3,
+    armForwardRad: number,
+    torsoClearanceM: number,
+    layerStaggerM: number
+  ) {
+    // 1. Arm Forward Bias: cleanly pivots whole arm chain forward/back around chest lateral axis (_vChestX)
+    if (Math.abs(armForwardRad) > 1e-4) {
+      _qArmFwd.setFromAxisAngle(_vChestX, -armForwardRad);
+      elbowOut.sub(shoulderPt).applyQuaternion(_qArmFwd).add(shoulderPt);
+      wristOut.sub(shoulderPt).applyQuaternion(_qArmFwd).add(shoulderPt);
+      indexOut.sub(shoulderPt).applyQuaternion(_qArmFwd).add(shoulderPt);
+      pinkyOut.sub(shoulderPt).applyQuaternion(_qArmFwd).add(shoulderPt);
+    }
+
+    if (torsoClearanceM <= 0.002) return;
+
+    const torsoHalfW = Math.max(0.11, shoulderWidth * 0.48);
+    const upperLen = Math.max(0.18, elbowOut.distanceTo(shoulderPt));
+    const foreLen = Math.max(0.16, wristOut.distanceTo(elbowOut));
+
+    // Helper: push an arm joint cleanly outside the chest capsule & guard against cross-body Z-flip into the back
+    const resolvePoint = (pt: THREE.Vector3, extraFwd: number, isWrist: boolean): boolean => {
+      _vArmRel.copy(pt).sub(midHip);
+      const h = _vArmRel.dot(_vChestY);
+      const vMask =
+        THREE.MathUtils.smoothstep(h, -0.14, 0.03) *
+        (1 - THREE.MathUtils.smoothstep(h, torsoLen + 0.06, torsoLen + 0.2));
+      if (vMask <= 0.005) return false;
+
+      const lat = _vArmRel.dot(_vChestX);
+      const fwd = _vArmRel.dot(_vChestZ);
+
+      // How far this arm has crossed inward toward/past the torso centerline (positive = crossed to opposite side!)
+      const inwardLat = -lat * side;
+      const crossFactor = THREE.MathUtils.smoothstep(
+        inwardLat,
+        isWrist ? -torsoHalfW * 0.35 : -torsoHalfW * 0.15,
+        torsoHalfW * 0.18
+      );
+
+      let targetFwd = fwd;
+
+      // Guard A: Cross-Body Front Lock — a crossed wrist/elbow crossing past chest center CANNOT pierce into the back
+      if (crossFactor > 0.01) {
+        const minCrossFwd = (torsoClearanceM + extraFwd + (isWrist ? 0.035 : 0.015)) * crossFactor * vMask;
+        if (fwd < minCrossFwd) {
+          targetFwd = Math.max(targetFwd, minCrossFwd);
+        }
+      }
+
+      // Guard B: Elliptical Chest/Belly Capsule — keeps arms clear of bulky/stylized character chests
+      const rx = torsoHalfW * 0.9 + torsoClearanceM * 0.35;
+      const rz = torsoClearanceM + extraFwd + (isWrist ? 0.04 : 0.02);
+      const nLat = lat / Math.max(0.08, rx);
+      const nFwd = fwd / Math.max(0.05, rz);
+      const r2 = nLat * nLat + nFwd * nFwd;
+      if (r2 < 1.0 && (fwd > -0.06 || crossFactor > 0.15)) {
+        const surfaceFwd = rz * Math.sqrt(Math.max(0, 1 - Math.min(1, nLat * nLat)));
+        const pushedFwd = THREE.MathUtils.lerp(fwd, surfaceFwd, vMask);
+        if (pushedFwd > targetFwd) {
+          targetFwd = pushedFwd;
+        }
+      }
+
+      const pushZ = targetFwd - fwd;
+      if (pushZ > 1e-4) {
+        pt.addScaledVector(_vChestZ, pushZ);
+        return true;
+      }
+      return false;
+    };
+
+    // Resolve Elbow first (preserving upper-arm length), then Wrist (carrying fingers along)
+    _vArmDelta.copy(elbowOut);
+    if (resolvePoint(elbowOut, 0, false)) {
+      _vArmRel.copy(elbowOut).sub(shoulderPt);
+      if (_vArmRel.lengthSq() > 1e-5) {
+        _vArmRel.normalize().multiplyScalar(upperLen);
+        elbowOut.copy(shoulderPt).add(_vArmRel);
+      }
+      _vArmDelta.subVectors(elbowOut, _vArmDelta);
+      wristOut.add(_vArmDelta);
+      indexOut.add(_vArmDelta);
+      pinkyOut.add(_vArmDelta);
+    }
+
+    _vArmDelta.copy(wristOut);
+    if (resolvePoint(wristOut, layerStaggerM, true)) {
+      _vArmRel.copy(wristOut).sub(elbowOut);
+      if (_vArmRel.lengthSq() > 1e-5) {
+        _vArmRel.normalize().multiplyScalar(foreLen);
+        wristOut.copy(elbowOut).add(_vArmRel);
+      }
+      _vArmDelta.subVectors(wristOut, _vArmDelta);
+      indexOut.add(_vArmDelta);
+      pinkyOut.add(_vArmDelta);
+    }
+  }
+
   private solveArmChain(
     upperId: CanonicalBoneId,
     lowerId: CanonicalBoneId,
     handId: CanonicalBoneId,
     handPin: HandPinState,
+    side: 1 | -1,
+    midHip: THREE.Vector3,
+    torsoLen: number,
+    shoulderWidth: number,
     shoulderPt: THREE.Vector3,
-    elbowPt: THREE.Vector3,
-    wristPt: THREE.Vector3,
-    indexPt: THREE.Vector3,
-    pinkyPt: THREE.Vector3,
+    elbowPtRaw: THREE.Vector3,
+    wristPtRaw: THREE.Vector3,
+    indexPtRaw: THREE.Vector3,
+    pinkyPtRaw: THREE.Vector3,
     indexVis: number,
     pinkyVis: number,
     zOffsetRad: number,
+    armForwardRad: number,
+    torsoClearanceM: number,
+    layerStaggerM: number,
     settings: SolverSettings,
     dt: number
   ) {
+    // Work on scratch copies so One-Euro filtered landmarks are never mutated
+    _vArmElbow.copy(elbowPtRaw);
+    _vArmWrist.copy(wristPtRaw);
+    _vArmIndex.copy(indexPtRaw);
+    _vArmPinky.copy(pinkyPtRaw);
+
+    this.applyTorsoClearanceToArm(
+      side,
+      midHip,
+      torsoLen,
+      shoulderWidth,
+      shoulderPt,
+      _vArmElbow,
+      _vArmWrist,
+      _vArmIndex,
+      _vArmPinky,
+      armForwardRad,
+      torsoClearanceM,
+      layerStaggerM
+    );
+
+    const elbowPt = _vArmElbow;
+    const wristPt = _vArmWrist;
+    const indexPt = _vArmIndex;
+    const pinkyPt = _vArmPinky;
+
     // 1. Upper Arm: exact shoulder->elbow swing + anatomically clamped elbow-bend twist (eliminates 180° flips!)
     const upperCal = this.calibrated[upperId];
+    let hasUpperCarry = false;
     if (upperCal) {
       _vDir.copy(elbowPt).sub(shoulderPt);
       if (_vDir.lengthSq() > 1e-6) {
@@ -2371,6 +2557,27 @@ export class HumanoidRetargetSolver {
         } else {
           this.solveSwingOnlyBone(upperId, upperCal, _vDir, dt, settings.smoothing);
         }
+
+        // FK Offset Carry-Through: when user tweaks Upper Arm Pitch/Yaw/Roll, carry forearm & hand cleanly with it!
+        const upperOff = this.activeBoneOffsets[upperId];
+        if (
+          upperOff &&
+          (Math.abs(upperOff.pitchDeg) > 0.05 ||
+            Math.abs(upperOff.yawDeg) > 0.05 ||
+            Math.abs(upperOff.rollDeg) > 0.05)
+        ) {
+          _eUpperOff.set(
+            THREE.MathUtils.degToRad(upperOff.pitchDeg),
+            THREE.MathUtils.degToRad(upperOff.yawDeg),
+            THREE.MathUtils.degToRad(upperOff.rollDeg),
+            'YXZ'
+          );
+          _qUpperOff.setFromEuler(_eUpperOff);
+          upperCal.bone.getWorldQuaternion(_qUpperWorld);
+          _qUpperWorldInv.copy(_qUpperWorld).invert();
+          _qUpperCarry.copy(_qUpperWorld).multiply(_qUpperOff).multiply(_qUpperWorldInv);
+          hasUpperCarry = true;
+        }
       }
     }
 
@@ -2388,8 +2595,10 @@ export class HumanoidRetargetSolver {
       _vDir.copy(wristPt).sub(elbowPt);
       if (_vDir.lengthSq() > 1e-6) {
         _vDir.normalize();
+        if (hasUpperCarry) _vDir.applyQuaternion(_qUpperCarry).normalize();
         if (handPin.palmConf > 0.06 && palmSpan > 0.02) {
           _vPole.divideScalar(palmSpan);
+          if (hasUpperCarry) _vPole.applyQuaternion(_qUpperCarry).normalize();
           this.solveSwingTwistBone(
             lowerId,
             lowerCal,
@@ -2411,13 +2620,17 @@ export class HumanoidRetargetSolver {
     if (handCal) {
       const handSmooth = Math.min(0.95, settings.smoothing + 0.22);
       _vNextDir.copy(wristPt).sub(elbowPt);
-      if (_vNextDir.lengthSq() > 1e-6) _vNextDir.normalize();
+      if (_vNextDir.lengthSq() > 1e-6) {
+        _vNextDir.normalize();
+        if (hasUpperCarry) _vNextDir.applyQuaternion(_qUpperCarry).normalize();
+      }
 
       if (indexVis > 0.48 || pinkyVis > 0.48) {
         _vC.copy(indexPt).add(pinkyPt).multiplyScalar(0.5);
         _vDir.copy(_vC).sub(wristPt);
         if (_vDir.lengthSq() > 1e-5) {
           _vDir.normalize();
+          if (hasUpperCarry) _vDir.applyQuaternion(_qUpperCarry).normalize();
           // Clamp wrist bend strictly inside natural anatomical range (~52° from forearm direction)
           const alignDot = _vDir.dot(_vNextDir);
           if (alignDot < 0.6) {
@@ -2425,6 +2638,7 @@ export class HumanoidRetargetSolver {
           }
           if (handPin.palmConf > 0.1 && palmSpan > 0.02) {
             _vPole.copy(indexPt).sub(pinkyPt).normalize();
+            if (hasUpperCarry) _vPole.applyQuaternion(_qUpperCarry).normalize();
             this.solveSwingTwistBone(handId, handCal, _vDir, _vPole, 0.8, 0.65 * handPin.palmConf, dt, handSmooth);
           } else {
             this.solveSwingOnlyBone(handId, handCal, _vDir, dt, handSmooth, 0.78);

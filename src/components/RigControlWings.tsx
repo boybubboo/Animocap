@@ -213,6 +213,8 @@ export function RigControlWings({
   const structure = solverSettings.rigStructure || DEFAULT_RIG_STRUCTURE;
   const isStructureModified =
     Math.abs(structure.armSpreadDeg - DEFAULT_RIG_STRUCTURE.armSpreadDeg) > 0.1 ||
+    Math.abs((structure.armForwardDeg ?? 0) - DEFAULT_RIG_STRUCTURE.armForwardDeg) > 0.1 ||
+    Math.abs((structure.torsoClearanceCm ?? 10) - DEFAULT_RIG_STRUCTURE.torsoClearanceCm) > 0.1 ||
     Math.abs(structure.legSpreadDeg - DEFAULT_RIG_STRUCTURE.legSpreadDeg) > 0.1 ||
     Math.abs(structure.spinePitchDeg - DEFAULT_RIG_STRUCTURE.spinePitchDeg) > 0.1 ||
     Math.abs(structure.floorOffsetCm - DEFAULT_RIG_STRUCTURE.floorOffsetCm) > 0.1 ||
@@ -330,10 +332,33 @@ export function RigControlWings({
               </div>
 
               <PrecisionSlider
+                label="Torso Shield"
+                value={structure.torsoClearanceCm ?? DEFAULT_RIG_STRUCTURE.torsoClearanceCm}
+                min={0}
+                max={30}
+                step={1}
+                defaultValue={DEFAULT_RIG_STRUCTURE.torsoClearanceCm}
+                formatValue={(v) => (v <= 0 ? 'Off' : `${v} cm`)}
+                accent="cyan"
+                onChange={(v) => onUpdateStructure({ torsoClearanceCm: v })}
+              />
+
+              <PrecisionSlider
+                label="Arm Forward"
+                value={structure.armForwardDeg ?? DEFAULT_RIG_STRUCTURE.armForwardDeg}
+                min={-45}
+                max={90}
+                step={1}
+                defaultValue={DEFAULT_RIG_STRUCTURE.armForwardDeg}
+                formatValue={(v) => `${v > 0 ? '+' : ''}${v}°`}
+                onChange={(v) => onUpdateStructure({ armForwardDeg: v })}
+              />
+
+              <PrecisionSlider
                 label="Arm Clearance"
                 value={structure.armSpreadDeg}
-                min={-30}
-                max={30}
+                min={-60}
+                max={60}
                 step={1}
                 defaultValue={DEFAULT_RIG_STRUCTURE.armSpreadDeg}
                 formatValue={(v) => `${v > 0 ? '+' : ''}${v}°`}
@@ -343,8 +368,8 @@ export function RigControlWings({
               <PrecisionSlider
                 label="Stance Width"
                 value={structure.legSpreadDeg}
-                min={-20}
-                max={20}
+                min={-40}
+                max={40}
                 step={1}
                 defaultValue={DEFAULT_RIG_STRUCTURE.legSpreadDeg}
                 formatValue={(v) => `${v > 0 ? '+' : ''}${v}°`}
@@ -354,8 +379,8 @@ export function RigControlWings({
               <PrecisionSlider
                 label="Torso Lean"
                 value={structure.spinePitchDeg}
-                min={-25}
-                max={25}
+                min={-45}
+                max={45}
                 step={1}
                 defaultValue={DEFAULT_RIG_STRUCTURE.spinePitchDeg}
                 formatValue={(v) => `${v > 0 ? '+' : ''}${v}°`}
@@ -580,8 +605,8 @@ export function RigControlWings({
               <PrecisionSlider
                 label="Pitch (X)"
                 value={activeBoneCfg.pitchDeg}
-                min={-60}
-                max={60}
+                min={-180}
+                max={180}
                 step={1}
                 defaultValue={0}
                 formatValue={(v) => `${v > 0 ? '+' : ''}${v}°`}
@@ -591,8 +616,8 @@ export function RigControlWings({
               <PrecisionSlider
                 label="Yaw (Y)"
                 value={activeBoneCfg.yawDeg}
-                min={-60}
-                max={60}
+                min={-180}
+                max={180}
                 step={1}
                 defaultValue={0}
                 formatValue={(v) => `${v > 0 ? '+' : ''}${v}°`}
@@ -602,8 +627,8 @@ export function RigControlWings({
               <PrecisionSlider
                 label="Roll (Z)"
                 value={activeBoneCfg.rollDeg}
-                min={-60}
-                max={60}
+                min={-180}
+                max={180}
                 step={1}
                 defaultValue={0}
                 formatValue={(v) => `${v > 0 ? '+' : ''}${v}°`}
