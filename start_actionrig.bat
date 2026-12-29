@@ -29,9 +29,15 @@ goto missing_python
 
 :check_deps
 REM 3. Install frontend dependencies once
-if exist "node_modules" goto deps_ready
+if exist "node_modules\.bin\vite.cmd" goto deps_ready
 echo [1/3] First-time setup: installing web app packages via npm install...
 call npm install
+if errorlevel 1 goto npm_retry
+goto launch_services
+
+:npm_retry
+echo [1/3] Retrying npm install with legacy peer resolution...
+call npm install --legacy-peer-deps
 if errorlevel 1 goto npm_failed
 goto launch_services
 

@@ -23,9 +23,9 @@ else
   exit 1
 fi
 
-if [ ! -d "node_modules" ]; then
+if [ ! -x "node_modules/.bin/vite" ]; then
   echo "[1/3] First-time setup: running npm install..."
-  npm install
+  npm install || npm install --legacy-peer-deps
 else
   echo "[1/3] Web app packages already installed."
 fi
