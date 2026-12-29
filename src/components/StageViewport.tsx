@@ -5,6 +5,7 @@ import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { RectAreaLightUniformsLib } from 'three/addons/lights/RectAreaLightUniformsLib.js';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { FBXLoader } from 'three/addons/loaders/FBXLoader.js';
+import * as SkeletonUtils from 'three/addons/utils/SkeletonUtils.js';
 import { buildStudioActorRig, createMocapStageFloor } from '../engine/studioRigBuilder';
 import { HumanoidRetargetSolver } from '../engine/retargetSolver';
 import { detectWebGlCapabilities } from '../engine/gpuDetect';
@@ -12,8 +13,11 @@ import { sampleInterpolatedFrame } from '../engine/animationExporter';
 import type {
   BoneMapping,
   CameraPreset,
+  CanonicalBoneId,
+  CompareMode,
+  FaceBlendshapes,
+  MotionFrame,
   MotionTake,
-  PoseLandmark3D,
   RigInfo,
   SolverSettings,
 } from '../types/mocap';
@@ -24,17 +28,22 @@ export interface StageViewportHandle {
   updateBoneMapping: (mapping: BoneMapping) => void;
   recalibrateRestPose: () => void;
   getSolver: () => HumanoidRetargetSolver | null;
+  resetAllFilters: () => void;
 }
 
 interface StageViewportProps {
   activeTake: MotionTake | null;
+  compareTake: MotionTake | null;
+  compareMode: CompareMode;
   isPlaying: boolean;
   isLooping: boolean;
   playbackSpeed: number;
   currentTimeRef: React.MutableRefObject<number>;
   masterVideoRef: React.RefObject<HTMLVideoElement | null>;
   syncToVideo: boolean;
-  liveLandmarksRef: React.MutableRefObject<PoseLandmark3D[] | null>;
+  liveFrameRef: React.MutableRefObject<MotionFrame | null>;
+  activeFaceRef: React.MutableRefObject<FaceBlendshapes | null>;
+  compareDeltaCmRef: React.MutableRefObject<number | null>;
   isLiveTracking: boolean;
   solverSettings: SolverSettings;
   showSkeleton: boolean;
@@ -53,17 +62,112 @@ const CAMERA_PRESETS: Record<CameraPreset, { pos: [number, number, number]; targ
   front: { pos: [0, 1.32, 3.15], target: [0, 0.96, 0] },
   side: { pos: [3.15, 1.32, 0.1], target: [0, 0.96, 0] },
   'upper-body': { pos: [0.55, 1.48, 1.55], target: [0, 1.32, 0] },
+  face: { pos: [0.15, 1.6, 0.68], target: [0, 1.54, 0.04] },
 };
+
+const COMPARE_DELTA_JOINTS: CanonicalBoneId[] = [
+  'hips',
+  'chest',
+  'leftHand',
+  'rightHand',
+  'leftFoot',
+  'rightFoot',
+];
+
+function disposeObjectTree(root: THREE.Object3D) {
+  root.traverse((obj) => {
+    const m = obj as THREE.Mesh;
+    if (m.isMesh) {
+      m.geometry?.dispose();
+      const mats = Array.isArray(m.material) ? m.material : [m.material];
+      mats.forEach((mat) => {
+        if (!mat) return;
+        for (const val of Object.values(mat)) {
+          if (val && typeof val === 'object' && 'isTexture' in val && (val as THREE.Texture).isTexture) {
+            (val as THREE.Texture).dispose();
+          }
+        }
+        mat.dispose?.();
+      });
+    }
+  });
+}
+
+function applyCompareMaterialStyle(root: THREE.Object3D, ghost: boolean) {
+  root.traverse((obj) => {
+    const mesh = obj as THREE.Mesh;
+    if (!mesh.isMesh) return;
+    mesh.castShadow = !ghost;
+    mesh.receiveShadow = !ghost;
+    const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+    for (const mat of mats) {
+      if (!mat) continue;
+      if (mat.userData.origCompareOpacity === undefined) {
+        mat.userData.origCompareOpacity = mat.opacity;
+        mat.userData.origCompareTransparent = mat.transparent;
+        mat.userData.origCompareDepthWrite = mat.depthWrite;
+        if ('color' in mat && (mat as THREE.MeshStandardMaterial).color) {
+          mat.userData.origCompareColor = (mat as THREE.MeshStandardMaterial).color.getHex();
+        }
+        if ('emissive' in mat && (mat as THREE.MeshStandardMaterial).emissive) {
+          mat.userData.origCompareEmissive = (mat as THREE.MeshStandardMaterial).emissive.getHex();
+          mat.userData.origCompareEmissiveIntensity = (mat as THREE.MeshStandardMaterial).emissiveIntensity;
+        }
+      }
+
+      if (ghost) {
+        mat.transparent = true;
+        mat.opacity = 0.42;
+        mat.depthWrite = false;
+        if ('color' in mat && (mat as THREE.MeshStandardMaterial).color) {
+          (mat as THREE.MeshStandardMaterial).color.setHex(0x38bdf8);
+        }
+        if ('emissive' in mat && (mat as THREE.MeshStandardMaterial).emissive) {
+          (mat as THREE.MeshStandardMaterial).emissive.setHex(0x0284c7);
+          (mat as THREE.MeshStandardMaterial).emissiveIntensity = 0.65;
+        }
+      } else {
+        mat.transparent = Boolean(mat.userData.origCompareTransparent);
+        mat.opacity = typeof mat.userData.origCompareOpacity === 'number' ? mat.userData.origCompareOpacity : 1;
+        mat.depthWrite =
+          typeof mat.userData.origCompareDepthWrite === 'boolean' ? mat.userData.origCompareDepthWrite : true;
+        if (
+          typeof mat.userData.origCompareColor === 'number' &&
+          'color' in mat &&
+          (mat as THREE.MeshStandardMaterial).color
+        ) {
+          (mat as THREE.MeshStandardMaterial).color.setHex(mat.userData.origCompareColor);
+        }
+        if (
+          typeof mat.userData.origCompareEmissive === 'number' &&
+          'emissive' in mat &&
+          (mat as THREE.MeshStandardMaterial).emissive
+        ) {
+          (mat as THREE.MeshStandardMaterial).emissive.setHex(mat.userData.origCompareEmissive);
+          (mat as THREE.MeshStandardMaterial).emissiveIntensity =
+            typeof mat.userData.origCompareEmissiveIntensity === 'number'
+              ? mat.userData.origCompareEmissiveIntensity
+              : 0;
+        }
+      }
+      mat.needsUpdate = true;
+    }
+  });
+}
 
 export function StageViewport({
   activeTake,
+  compareTake,
+  compareMode,
   isPlaying,
   isLooping,
   playbackSpeed,
   currentTimeRef,
   masterVideoRef,
   syncToVideo,
-  liveLandmarksRef,
+  liveFrameRef,
+  activeFaceRef,
+  compareDeltaCmRef,
   isLiveTracking,
   solverSettings,
   showSkeleton,
@@ -82,6 +186,8 @@ export function StageViewport({
   // Sync latest React props into mutable refs so Three.js scene never tears down on UI state changes
   const propsRef = useRef({
     activeTake,
+    compareTake,
+    compareMode,
     isPlaying,
     isLooping,
     playbackSpeed,
@@ -97,6 +203,8 @@ export function StageViewport({
   });
   propsRef.current = {
     activeTake,
+    compareTake,
+    compareMode,
     isPlaying,
     isLooping,
     playbackSpeed,
@@ -118,8 +226,14 @@ export function StageViewport({
   });
 
   const skeletonHelperRef = useRef<THREE.SkeletonHelper | null>(null);
+  const compareSkeletonHelperRef = useRef<THREE.SkeletonHelper | null>(null);
   const activeRigRootRef = useRef<THREE.Object3D | null>(null);
+  const compareRigRootRef = useRef<THREE.Object3D | null>(null);
   const solverRef = useRef<HumanoidRetargetSolver | null>(null);
+  const compareSolverRef = useRef<HumanoidRetargetSolver | null>(null);
+  const compareHostRef = useRef<THREE.Group | null>(null);
+  const rebuildCompareRef = useRef<(() => void) | null>(null);
+  const prevCompareModeRef = useRef<CompareMode>('off');
 
   // Respond to camera preset trigger smoothly
   useEffect(() => {
@@ -130,14 +244,37 @@ export function StageViewport({
     cameraGoalRef.current.active = true;
   }, [cameraPreset, cameraPresetTrigger]);
 
+  // Frame both characters nicely when entering Side-by-Side mode
+  useEffect(() => {
+    const prev = prevCompareModeRef.current;
+    prevCompareModeRef.current = compareMode;
+
+    if (compareMode === 'side-by-side' && prev !== 'side-by-side') {
+      cameraGoalRef.current.pos.set(0, 1.42, 3.65);
+      cameraGoalRef.current.target.set(0, 0.96, 0);
+      cameraGoalRef.current.active = true;
+    }
+
+    rebuildCompareRef.current?.();
+    if (compareRigRootRef.current) {
+      applyCompareMaterialStyle(compareRigRootRef.current, compareMode === 'ghost');
+    }
+    if (compareSolverRef.current) {
+      compareSolverRef.current.resetFilters();
+    }
+  }, [compareMode, compareTake?.id]);
+
   // Toggle skeleton helper visibility
   useEffect(() => {
     if (skeletonHelperRef.current) {
       skeletonHelperRef.current.visible = showSkeleton;
     }
-  }, [showSkeleton]);
+    if (compareSkeletonHelperRef.current) {
+      compareSkeletonHelperRef.current.visible = showSkeleton && compareMode !== 'off' && Boolean(compareTake);
+    }
+  }, [showSkeleton, compareMode, compareTake]);
 
-  // Toggle mesh X-Ray / translucent inspection mode
+  // Toggle mesh X-Ray / translucent inspection mode on primary character
   useEffect(() => {
     const root = activeRigRootRef.current;
     if (!root) return;
@@ -224,8 +361,8 @@ export function StageViewport({
     keyLight.shadow.mapSize.set(2048, 2048);
     keyLight.shadow.camera.near = 0.5;
     keyLight.shadow.camera.far = 16;
-    keyLight.shadow.camera.left = -2.4;
-    keyLight.shadow.camera.right = 2.4;
+    keyLight.shadow.camera.left = -2.8;
+    keyLight.shadow.camera.right = 2.8;
     keyLight.shadow.camera.top = 2.8;
     keyLight.shadow.camera.bottom = -1.2;
     keyLight.shadow.bias = -0.0005;
@@ -244,18 +381,46 @@ export function StageViewport({
       scene.add(overheadSoftbox);
     }
 
-    // Calibrated mocap stage floor & contact shadow
+    // Calibrated mocap stage floor & contact shadows
     const maxAniso = renderer.capabilities.getMaxAnisotropy();
     const stageFloor = createMocapStageFloor(maxAniso);
     scene.add(stageFloor);
-    const contactShadow = stageFloor.getObjectByName('ContactShadow');
+    const contactShadow = stageFloor.getObjectByName('ContactShadow') as THREE.Mesh | undefined;
+
+    // Secondary contact shadow for Side-by-Side comparison character
+    const compareContactShadow = contactShadow ? contactShadow.clone() : null;
+    if (compareContactShadow) {
+      compareContactShadow.name = 'CompareContactShadow';
+      compareContactShadow.visible = false;
+      stageFloor.add(compareContactShadow);
+    }
+
+    // Subtle Foot-Pin Contact Rings (only shown when Skeleton Overlay is toggled on!)
+    const ringGeo = new THREE.RingGeometry(0.085, 0.106, 28);
+    ringGeo.rotateX(-Math.PI / 2);
+    const ringMat = new THREE.MeshBasicMaterial({
+      color: 0xf59e0b,
+      transparent: true,
+      opacity: 0.72,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    });
+    const leftFootRing = new THREE.Mesh(ringGeo, ringMat);
+    leftFootRing.position.y = 0.006;
+    leftFootRing.visible = false;
+    scene.add(leftFootRing);
+
+    const rightFootRing = new THREE.Mesh(ringGeo, ringMat);
+    rightFootRing.position.y = 0.006;
+    rightFootRing.visible = false;
+    scene.add(rightFootRing);
 
     // OrbitControls
     const controls = new OrbitControls(camera, renderer.domElement);
     controls.target.set(0, 0.96, 0);
     controls.enableDamping = !isSoftwareGl;
     controls.dampingFactor = 0.06;
-    controls.minDistance = 0.8;
+    controls.minDistance = 0.45;
     controls.maxDistance = 9.0;
     controls.maxPolarAngle = Math.PI * 0.495;
     controls.update();
@@ -264,12 +429,100 @@ export function StageViewport({
       cameraGoalRef.current.active = false;
     });
 
-    // Character host container
+    // Primary & Comparison character host containers
     const characterHost = new THREE.Group();
     characterHost.name = 'CharacterHost';
     scene.add(characterHost);
 
+    const compareHost = new THREE.Group();
+    compareHost.name = 'CompareCharacterHost';
+    compareHost.visible = false;
+    scene.add(compareHost);
+    compareHostRef.current = compareHost;
+
+    // Template metadata so we can rebuild a matching comparison twin whenever Compare Mode turns on
+    let currentRigFormat: 'procedural' | 'glb' | 'fbx' = 'procedural';
+    let currentRigScale = 1.0;
+
+    const clearCompareCharacter = () => {
+      if (compareSkeletonHelperRef.current) {
+        scene.remove(compareSkeletonHelperRef.current);
+        compareSkeletonHelperRef.current.dispose();
+        compareSkeletonHelperRef.current = null;
+      }
+      if (compareRigRootRef.current) {
+        compareHost.remove(compareRigRootRef.current);
+        disposeObjectTree(compareRigRootRef.current);
+        compareRigRootRef.current = null;
+      }
+      compareSolverRef.current = null;
+      compareHost.visible = false;
+      if (compareContactShadow) compareContactShadow.visible = false;
+    };
+
+    const ensureCompareCharacter = () => {
+      const { compareMode: mode, compareTake: cTake, showSkeleton: skel } = propsRef.current;
+      const shouldShow = mode !== 'off' && Boolean(cTake);
+      if (!shouldShow) {
+        compareHost.visible = false;
+        if (compareContactShadow) compareContactShadow.visible = false;
+        if (compareSkeletonHelperRef.current) compareSkeletonHelperRef.current.visible = false;
+        return;
+      }
+
+      if (!compareRigRootRef.current) {
+        let twinRoot: THREE.Object3D;
+        if (currentRigFormat === 'procedural' || !activeRigRootRef.current) {
+          // Cyan-accented Studio Mannequin twin for unmistakable Engine B identity
+          twinRoot = buildStudioActorRig(0x22d3ee).root;
+        } else {
+          // Temporarily reset primary rig to bind pose to take a clean SkeletonUtils clone
+          const primarySolver = solverRef.current;
+          primarySolver?.resetToRestPose();
+          twinRoot = SkeletonUtils.clone(activeRigRootRef.current);
+          // Clone materials on twin so Ghost tint never mutates primary character
+          twinRoot.traverse((obj) => {
+            const mesh = obj as THREE.Mesh;
+            if (!mesh.isMesh) return;
+            if (Array.isArray(mesh.material)) {
+              mesh.material = mesh.material.map((m) => m.clone());
+            } else if (mesh.material) {
+              mesh.material = mesh.material.clone();
+            }
+          });
+        }
+
+        compareHost.add(twinRoot);
+        twinRoot.updateMatrixWorld(true);
+        compareRigRootRef.current = twinRoot;
+
+        const twinSolver = new HumanoidRetargetSolver(twinRoot, solverRef.current?.mapping);
+        twinSolver.rootScale = currentRigScale;
+        compareSolverRef.current = twinSolver;
+
+        if (twinSolver.allBones.length > 0) {
+          const helper = new THREE.SkeletonHelper(twinRoot);
+          const mat = helper.material as THREE.LineBasicMaterial;
+          mat.color.setHex(0x22d3ee);
+          mat.depthTest = false;
+          helper.renderOrder = 998;
+          helper.visible = skel;
+          scene.add(helper);
+          compareSkeletonHelperRef.current = helper;
+        }
+      }
+
+      applyCompareMaterialStyle(compareRigRootRef.current, mode === 'ghost');
+      compareHost.visible = true;
+      if (compareSkeletonHelperRef.current) {
+        compareSkeletonHelperRef.current.visible = skel;
+      }
+    };
+
+    rebuildCompareRef.current = ensureCompareCharacter;
+
     const clearCurrentCharacter = () => {
+      clearCompareCharacter();
       if (skeletonHelperRef.current) {
         scene.remove(skeletonHelperRef.current);
         skeletonHelperRef.current.dispose();
@@ -277,23 +530,7 @@ export function StageViewport({
       }
       if (activeRigRootRef.current) {
         characterHost.remove(activeRigRootRef.current);
-        activeRigRootRef.current.traverse((obj) => {
-          const m = obj as THREE.Mesh;
-          if (m.isMesh) {
-            m.geometry?.dispose();
-            const mats = Array.isArray(m.material) ? m.material : [m.material];
-            mats.forEach((mat) => {
-              if (!mat) return;
-              // Explicitly release GPU texture memory from uploaded GLB/FBX materials
-              for (const val of Object.values(mat)) {
-                if (val && typeof val === 'object' && 'isTexture' in val && (val as THREE.Texture).isTexture) {
-                  (val as THREE.Texture).dispose();
-                }
-              }
-              mat.dispose?.();
-            });
-          }
-        });
+        disposeObjectTree(activeRigRootRef.current);
         activeRigRootRef.current = null;
       }
       solverRef.current = null;
@@ -306,6 +543,7 @@ export function StageViewport({
       format: 'procedural' | 'glb' | 'fbx'
     ) => {
       clearCurrentCharacter();
+      currentRigFormat = format;
 
       // Enable shadows & calibrate environment intensity
       modelRoot.traverse((obj) => {
@@ -343,6 +581,7 @@ export function StageViewport({
         modelRoot.position.z -= scaledCenter.z;
         modelRoot.position.y -= scaledBox.min.y;
       }
+      currentRigScale = appliedScale;
 
       characterHost.add(modelRoot);
       modelRoot.updateMatrixWorld(true);
@@ -382,12 +621,15 @@ export function StageViewport({
         });
       }
 
+      // If Compare Mode is already active, immediately spawn the matching comparison twin
+      ensureCompareCharacter();
+
       const info = solver.getRigInfo(id, name, format);
       propsRef.current.onRigLoaded(info, { ...solver.mapping });
     };
 
     const loadDefaultStudioRig = () => {
-      const { root } = buildStudioActorRig();
+      const { root } = buildStudioActorRig(0xd98218);
       mountCharacter(root, 'studio-actor-rig', 'Studio Mannequin Rig', 'procedural');
     };
 
@@ -443,6 +685,7 @@ export function StageViewport({
       updateBoneMapping: (mapping: BoneMapping) => {
         if (!solverRef.current) return;
         solverRef.current.updateMapping(mapping);
+        compareSolverRef.current?.updateMapping(mapping);
         const solver = solverRef.current;
         const info = solver.getRigInfo(
           'active',
@@ -452,11 +695,20 @@ export function StageViewport({
         propsRef.current.onRigLoaded(info, { ...solver.mapping });
       },
       recalibrateRestPose: () => {
-        if (!solverRef.current) return;
-        solverRef.current.resetToRestPose();
-        solverRef.current.calibrateRestPose();
+        if (solverRef.current) {
+          solverRef.current.resetToRestPose();
+          solverRef.current.calibrateRestPose();
+        }
+        if (compareSolverRef.current) {
+          compareSolverRef.current.resetToRestPose();
+          compareSolverRef.current.calibrateRestPose();
+        }
       },
       getSolver: () => solverRef.current,
+      resetAllFilters: () => {
+        solverRef.current?.resetFilters();
+        compareSolverRef.current?.resetFilters();
+      },
     };
 
     // Resize listener
@@ -470,12 +722,15 @@ export function StageViewport({
     };
     window.addEventListener('resize', handleResize);
 
-    // Animation loop with software-WebGL afterDraw pacing
+    // Animation loop with software-WebGL afterDraw pacing (Zero-GC scratch vectors)
     let frameId = 0;
     let disposed = false;
     let lastNow = performance.now();
     let lastUiSync = 0;
     const hipsWorldPos = new THREE.Vector3();
+    const compareHipsWorldPos = new THREE.Vector3();
+    const deltaA = new THREE.Vector3();
+    const deltaB = new THREE.Vector3();
 
     const afterDraw = (cb: () => void) => {
       const gl = renderer.getContext() as WebGL2RenderingContext;
@@ -510,12 +765,15 @@ export function StageViewport({
 
       const {
         activeTake: take,
+        compareTake: cTake,
+        compareMode: cMode,
         isPlaying: playing,
         isLooping: looping,
         playbackSpeed: speed,
         syncToVideo: useVideoClock,
         isLiveTracking: live,
         solverSettings: settings,
+        showSkeleton: skelVisible,
       } = propsRef.current;
 
       // Smooth damped camera preset transitions
@@ -538,21 +796,42 @@ export function StageViewport({
 
       controls.update();
 
-      // Apply live webcam pose OR playback take pose onto the character skeleton
+      // Smooth host X separation for Side-by-Side vs centered Ghost/Solo
+      const isCompareActive = cMode !== 'off' && Boolean(cTake) && !live;
+      const targetPrimaryX = isCompareActive && cMode === 'side-by-side' ? -0.68 : 0;
+      const targetCompareX = isCompareActive && cMode === 'side-by-side' ? 0.68 : 0;
+      characterHost.position.x = THREE.MathUtils.damp(characterHost.position.x, targetPrimaryX, 10, dt);
+      compareHost.position.x = THREE.MathUtils.damp(compareHost.position.x, targetCompareX, 10, dt);
+
+      // Apply live webcam pose OR playback take pose onto primary (& optional compare) skeleton
       const solver = solverRef.current;
+      const compareSolver = compareSolverRef.current;
+
       if (solver) {
-        if (live && liveLandmarksRef.current) {
-          solver.applyPose(liveLandmarksRef.current, dt, settings);
+        if (live && liveFrameRef.current) {
+          const liveFrame = liveFrameRef.current;
+          const liveFace = settings.captureFace ? liveFrame.faceBlendshapes ?? undefined : undefined;
+          solver.applyPoseFrame(
+            {
+              worldLandmarks: liveFrame.worldLandmarks,
+              landmarks: liveFrame.landmarks,
+              headRotation: liveFrame.headRotation,
+              faceBlendshapes: liveFace,
+            },
+            dt,
+            settings
+          );
+          activeFaceRef.current = liveFace ?? null;
+          compareDeltaCmRef.current = null;
         } else if (take && take.frames.length > 0) {
           if (playing) {
             const vid = useVideoClock ? masterVideoRef.current : null;
             if (vid && vid.readyState >= 2 && !vid.paused && !vid.seeking && Number.isFinite(vid.currentTime)) {
-              // Video element is the smooth hardware master clock — zero frame skips, zero drift
               const prevT = currentTimeRef.current;
               const nextT = Math.min(take.duration, Math.max(0, vid.currentTime));
               if (Math.abs(prevT - nextT) > 0.35) {
-                // Clean loop wrap-around or seek jump — release stale foot pins & facing state
                 solver.resetFilters();
+                compareSolver?.resetFilters();
               }
               currentTimeRef.current = nextT;
             } else if (!useVideoClock || !vid) {
@@ -561,6 +840,7 @@ export function StageViewport({
                 if (looping) {
                   nextT = nextT % Math.max(0.05, take.duration);
                   solver.resetFilters();
+                  compareSolver?.resetFilters();
                 } else {
                   nextT = take.duration;
                   propsRef.current.onPlaybackEnd();
@@ -573,15 +853,78 @@ export function StageViewport({
               propsRef.current.onTimeUpdate(currentTimeRef.current);
             }
           }
+
           const sampledFrame = sampleInterpolatedFrame(take, currentTimeRef.current);
           solver.applyPoseFrame(sampledFrame, dt, settings, take.referenceScreenHip);
+
+          let faceForMonitor = sampledFrame.faceBlendshapes ?? null;
+
+          // Frame-locked Compare character update
+          if (isCompareActive && compareSolver && cTake && cTake.frames.length > 0) {
+            const cTime = Math.min(cTake.duration, currentTimeRef.current);
+            const cSample = sampleInterpolatedFrame(cTake, cTime);
+            compareSolver.applyPoseFrame(cSample, dt, settings, cTake.referenceScreenHip);
+            if (!faceForMonitor && cSample.faceBlendshapes) {
+              faceForMonitor = cSample.faceBlendshapes;
+            }
+
+            // Compute live joint divergence (cm) between Engine A and Engine B (removing side-by-side X offset)
+            let distSum = 0;
+            let distCount = 0;
+            const sepX = compareHost.position.x - characterHost.position.x;
+            for (let i = 0; i < COMPARE_DELTA_JOINTS.length; i++) {
+              const id = COMPARE_DELTA_JOINTS[i];
+              const calA = solver.calibrated[id];
+              const calB = compareSolver.calibrated[id];
+              if (calA && calB) {
+                calA.bone.getWorldPosition(deltaA);
+                calB.bone.getWorldPosition(deltaB);
+                deltaB.x -= sepX;
+                distSum += deltaA.distanceTo(deltaB);
+                distCount++;
+              }
+            }
+            compareDeltaCmRef.current = distCount > 0 ? (distSum / distCount) * 100 : null;
+          } else {
+            compareDeltaCmRef.current = null;
+          }
+
+          activeFaceRef.current = faceForMonitor;
         }
 
-        // Keep contact shadow centered under character hips
+        // Keep primary contact shadow centered under character hips
         if (contactShadow && solver.calibrated.hips) {
           solver.calibrated.hips.bone.getWorldPosition(hipsWorldPos);
           contactShadow.position.x = hipsWorldPos.x;
           contactShadow.position.z = hipsWorldPos.z;
+        }
+
+        // Keep compare contact shadow centered under Engine B in Side-by-Side mode
+        if (compareContactShadow) {
+          if (isCompareActive && cMode === 'side-by-side' && compareSolver?.calibrated.hips) {
+            compareSolver.calibrated.hips.bone.getWorldPosition(compareHipsWorldPos);
+            compareContactShadow.position.x = compareHipsWorldPos.x;
+            compareContactShadow.position.z = compareHipsWorldPos.z;
+            compareContactShadow.visible = true;
+          } else {
+            compareContactShadow.visible = false;
+          }
+        }
+
+        // Subtle Foot Pin IK floor contact rings (only shown when Skeleton Overlay is enabled)
+        if (skelVisible && settings.footLock) {
+          const pin = solver.getFootPinStatus();
+          leftFootRing.visible = pin.leftLocked;
+          if (pin.leftLocked) {
+            leftFootRing.position.set(pin.leftAnchor.x, 0.006, pin.leftAnchor.z);
+          }
+          rightFootRing.visible = pin.rightLocked;
+          if (pin.rightLocked) {
+            rightFootRing.position.set(pin.rightAnchor.x, 0.006, pin.rightAnchor.z);
+          }
+        } else {
+          leftFootRing.visible = false;
+          rightFootRing.visible = false;
         }
       }
 
@@ -604,6 +947,8 @@ export function StageViewport({
       renderer.domElement.removeEventListener('webglcontextlost', onContextLost);
       renderer.domElement.removeEventListener('webglcontextrestored', onContextRestored);
       clearCurrentCharacter();
+      ringGeo.dispose();
+      ringMat.dispose();
       controls.dispose();
       envTex.dispose();
       renderer.dispose();
@@ -611,8 +956,16 @@ export function StageViewport({
         container.removeChild(renderer.domElement);
       }
       viewportHandleRef.current = null;
+      rebuildCompareRef.current = null;
     };
-  }, [currentTimeRef, liveLandmarksRef, masterVideoRef, viewportHandleRef]);
+  }, [
+    activeFaceRef,
+    compareDeltaCmRef,
+    currentTimeRef,
+    liveFrameRef,
+    masterVideoRef,
+    viewportHandleRef,
+  ]);
 
   return (
     <div className="relative w-full h-full overflow-hidden bg-[#0b0d11]">

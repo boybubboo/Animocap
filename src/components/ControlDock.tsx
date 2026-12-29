@@ -4,6 +4,7 @@ import {
   Check,
   ChevronDown,
   ChevronUp,
+  Columns2,
   Copy,
   Cpu,
   Download,
@@ -16,6 +17,7 @@ import {
   Repeat,
   RotateCcw,
   Sliders,
+  Smile,
   Square,
   Trash2,
   Upload,
@@ -28,10 +30,13 @@ import {
   type BoneMapping,
   type CameraPreset,
   type CanonicalBoneId,
+  type CompareMode,
   type CudaServerStatus,
   type GpuCapabilities,
+  type ModelQualityTier,
   type MotionTake,
   type RigInfo,
+  type SolverEngineMode,
   type SolverSettings,
   type UploadedAssetMeta,
 } from '../types/mocap';
@@ -69,7 +74,10 @@ interface ControlDockProps {
   onStartRecordTake: () => void;
   onStopRecordTake: () => void;
   onUploadVideoFile: (file: File) => void;
-  onReprocessWithActionMeshCuda: () => void;
+  onRunCompareEngine: (targetEngine: SolverEngineMode) => void;
+  compareMode: CompareMode;
+  canCompare: boolean;
+  onToggleCompareMode: () => void;
 
   // Character Rig
   rigInfo: RigInfo | null;
@@ -94,6 +102,8 @@ interface ControlDockProps {
   cudaStatus: CudaServerStatus;
   onTestCudaBridge: () => void;
   onDownloadCudaScript: () => void;
+  downloadingModelId: 'google-gnm-v4' | 'meta-actionmesh-v2' | null;
+  onDownloadFullModel: (modelId: 'google-gnm-v4' | 'meta-actionmesh-v2') => void;
 
   // Export
   exportFps: 30 | 60;
@@ -149,7 +159,10 @@ export function ControlDock(props: ControlDockProps) {
     onStartRecordTake,
     onStopRecordTake,
     onUploadVideoFile,
-    onReprocessWithActionMeshCuda,
+    onRunCompareEngine,
+    compareMode,
+    canCompare,
+    onToggleCompareMode,
     rigInfo,
     boneMapping,
     showSkeleton,
@@ -168,6 +181,8 @@ export function ControlDock(props: ControlDockProps) {
     cudaStatus,
     onTestCudaBridge,
     onDownloadCudaScript,
+    downloadingModelId,
+    onDownloadFullModel,
     exportFps,
     onChangeExportFps,
     exportClipName,
@@ -192,6 +207,23 @@ export function ControlDock(props: ControlDockProps) {
   const duration = activeTake?.duration ?? 0;
   const totalBytes = uploadedAssets.reduce((sum, a) => sum + a.sizeBytes, 0);
   const activeTakeAssetId = activeTake?.assetId || null;
+
+  const isRunningLocalCuda =
+    cudaStatus.connected &&
+    (solverSettings.engine === 'actionmesh-v2-cuda' ||
+      (solverSettings.engine === 'google-gnm' && solverSettings.modelTier === 'cuda-full'));
+
+  const activeTierTag = isRunningLocalCuda
+    ? solverSettings.engine === 'actionmesh-v2-cuda'
+      ? 'Local CUDA · ActionMesh v2'
+      : 'Local CUDA · GNM v4'
+    : solverSettings.modelTier === 'cuda-full'
+      ? 'Local CUDA Offline · Browser Heavy'
+      : solverSettings.modelTier === 'lite'
+        ? 'Browser · Lite'
+        : solverSettings.modelTier === 'full'
+          ? 'Browser · Full'
+          : 'Browser · Heavy';
 
   return (
     <div
@@ -253,7 +285,7 @@ export function ControlDock(props: ControlDockProps) {
                   label: uploadedAssets.length > 0 ? `Files (${uploadedAssets.length})` : 'Files',
                   icon: FolderOpen,
                 },
-                { id: 'solver', label: 'ActionMesh Solver', icon: Cpu },
+                { id: 'solver', label: 'Engines & Solver', icon: Cpu },
                 { id: 'export', label: 'Bake & Export', icon: Download },
               ] as const
             ).map(({ id, label, icon: Icon }) => (
@@ -282,6 +314,7 @@ export function ControlDock(props: ControlDockProps) {
                 { id: 'front', label: 'Front' },
                 { id: 'side', label: 'Side' },
                 { id: 'upper-body', label: 'Upper' },
+                { id: 'face', label: 'Face' },
               ] as const
             ).map((v) => (
               <button
@@ -356,21 +389,85 @@ export function ControlDock(props: ControlDockProps) {
                     <span>Upload Acting Video</span>
                   </button>
 
-                  {activeTake?.videoBlob && cudaStatus.connected && (
+                  {/* Contextual 1-Click Engine Cross-Extract for Side-by-Side Comparison */}
+                  {activeTake?.videoBlob && activeTake.source !== 'google-gnm-gpu' && activeTake.source !== 'google-gnm-cuda' && (
                     <button
                       type="button"
-                      onClick={onReprocessWithActionMeshCuda}
+                      onClick={() => onRunCompareEngine('google-gnm')}
+                      disabled={isProcessingVideo}
+                      className="flex items-center gap-1.5 rounded-lg border border-cyan-500/40 bg-cyan-500/10 px-3 py-2 text-xs font-medium text-cyan-300 hover:bg-cyan-500/20 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+                    >
+                      <Smile className="w-3.5 h-3.5" />
+                      <span>Run Google GNM + Face</span>
+                    </button>
+                  )}
+
+                  {activeTake?.videoBlob && cudaStatus.connected && activeTake.source !== 'actionmesh-v2-cuda' && (
+                    <button
+                      type="button"
+                      onClick={() => onRunCompareEngine('actionmesh-v2-cuda')}
                       disabled={isProcessingVideo}
                       className="flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs font-medium text-amber-300 hover:bg-amber-500/20 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
                     >
                       <Cpu className="w-3.5 h-3.5" />
-                      <span>Refine via ActionMesh v2 CUDA</span>
+                      <span>Run Meta ActionMesh v2</span>
+                    </button>
+                  )}
+
+                  {canCompare && (
+                    <button
+                      type="button"
+                      onClick={onToggleCompareMode}
+                      className={`flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                        compareMode !== 'off'
+                          ? 'border-cyan-500/50 bg-cyan-500/15 text-cyan-300'
+                          : 'border-slate-700 bg-[#151a23] text-slate-300 hover:text-white'
+                      }`}
+                    >
+                      <Columns2 className="w-3.5 h-3.5" />
+                      <span>{compareMode !== 'off' ? 'Comparing' : 'Compare'}</span>
                     </button>
                   )}
                 </div>
 
-                {/* Take Selector */}
-                <div className="flex items-center gap-2">
+                {/* Engine Quick-Pick + Lite-to-Heavy Tier + Take Selector */}
+                <div className="flex flex-wrap items-center gap-2">
+                  <select
+                    aria-label="Active capture engine"
+                    value={solverSettings.engine}
+                    onChange={(e) => onUpdateSolver({ engine: e.target.value as SolverEngineMode })}
+                    className="rounded-lg border border-slate-700 bg-[#151a23] px-2.5 py-1.5 text-xs text-cyan-300 focus:border-cyan-400 focus:outline-none"
+                  >
+                    <option value="google-gnm">Engine: Google GNM + Face</option>
+                    <option value="actionmesh-v2-cuda">Engine: Meta ActionMesh v2</option>
+                    <option value="browser-gpu">Engine: Browser GPU (Body)</option>
+                  </select>
+                  {solverSettings.engine !== 'actionmesh-v2-cuda' && (
+                    <select
+                      aria-label="Model weight tier"
+                      value={solverSettings.modelTier}
+                      onChange={(e) => onUpdateSolver({ modelTier: e.target.value as ModelQualityTier })}
+                      className="rounded-lg border border-slate-700 bg-[#151a23] px-2 py-1.5 text-xs text-slate-200 focus:border-amber-500 focus:outline-none"
+                    >
+                      <option value="lite">Lite · Browser (5 MB)</option>
+                      <option value="full">Full · Browser (9 MB)</option>
+                      <option value="heavy">Heavy · Browser (30 MB)</option>
+                      {solverSettings.engine === 'google-gnm' && (
+                        <option value="cuda-full">Full Neural · Local CUDA</option>
+                      )}
+                    </select>
+                  )}
+                  <span
+                    className={`text-[11px] font-mono-tabular whitespace-nowrap hidden md:inline ${
+                      isRunningLocalCuda
+                        ? 'text-emerald-400'
+                        : solverSettings.modelTier === 'cuda-full'
+                          ? 'text-amber-400'
+                          : 'text-slate-400'
+                    }`}
+                  >
+                    {activeTierTag}
+                  </span>
                   <label htmlFor="take-select" className="text-xs text-slate-400 whitespace-nowrap">
                     Take
                   </label>
@@ -541,14 +638,24 @@ export function ControlDock(props: ControlDockProps) {
                 </div>
 
                 {rigInfo && (
-                  <div className="flex items-center gap-2 text-xs text-slate-400">
+                  <div className="flex flex-wrap items-center gap-2 text-xs text-slate-400">
                     <span className="text-slate-200 font-medium truncate max-w-[170px]">{rigInfo.name}</span>
                     <span aria-hidden="true">·</span>
                     <span className="font-mono-tabular">
-                      {rigInfo.mappedCount}/{CANONICAL_BONE_LIST.length} joints mapped
+                      {rigInfo.mappedCount}/{CANONICAL_BONE_LIST.length} joints
                     </span>
                     <span aria-hidden="true">·</span>
                     <span>{rigInfo.detectedRestPose}</span>
+                    {rigInfo.hasFacialMorphs && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span className="text-cyan-400">
+                          {rigInfo.morphTargetCount > 0
+                            ? `${rigInfo.morphTargetCount} face morphs`
+                            : 'Studio Face Ready'}
+                        </span>
+                      </>
+                    )}
                   </div>
                 )}
               </div>
@@ -734,58 +841,169 @@ export function ControlDock(props: ControlDockProps) {
             </div>
           )}
 
-          {/* TAB 4: ACTIONMESH SOLVER & NVIDIA GPU BRIDGE */}
+          {/* TAB 4: ENGINES & SOLVER (GOOGLE GNM + META ACTIONMESH V2 + CUDA BRIDGE) */}
           {activeTab === 'solver' && (
             <div className="space-y-3.5">
-              {/* Engine Selection + Hardware GPU readout */}
+              {/* Dual-Engine Selection + Inline Runtime Tier Readout */}
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div className="studio-scroll flex items-center gap-1 rounded-lg bg-[#151a23] p-1 overflow-x-auto max-w-full">
                   <button
                     type="button"
-                    onClick={() => onUpdateSolver({ engine: 'browser-gpu' })}
+                    onClick={() => onUpdateSolver({ engine: 'google-gnm', captureFace: true })}
+                    className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                      solverSettings.engine === 'google-gnm'
+                        ? 'bg-[#222938] text-cyan-300'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    Google GNM + Face
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onUpdateSolver({ engine: 'actionmesh-v2-cuda', modelTier: 'cuda-full' })}
+                    className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                      solverSettings.engine === 'actionmesh-v2-cuda'
+                        ? 'bg-[#222938] text-amber-300'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    Meta ActionMesh v2
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onUpdateSolver({
+                        engine: 'browser-gpu',
+                        modelTier: solverSettings.modelTier === 'cuda-full' ? 'heavy' : solverSettings.modelTier,
+                      })
+                    }
                     className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                       solverSettings.engine === 'browser-gpu'
                         ? 'bg-[#222938] text-white'
                         : 'text-slate-400 hover:text-slate-200'
                     }`}
                   >
-                    Browser GPU Solver (Instant)
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => onUpdateSolver({ engine: 'actionmesh-v2-cuda' })}
-                    className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
-                      solverSettings.engine === 'actionmesh-v2-cuda'
-                        ? 'bg-[#222938] text-white'
-                        : 'text-slate-400 hover:text-slate-200'
-                    }`}
-                  >
-                    Local NVIDIA CUDA — Meta ActionMesh v2
+                    Browser GPU (Body Only)
                   </button>
                 </div>
 
-                <div className="text-xs text-slate-400 truncate max-w-sm">
-                  <span className={gpuCaps.isNvidia ? 'text-amber-400 font-medium' : 'text-slate-300'}>
-                    {gpuCaps.rendererName}
+                <div className="flex flex-wrap items-center gap-2 text-xs text-slate-400">
+                  <span
+                    className={`font-mono-tabular font-medium ${
+                      isRunningLocalCuda
+                        ? 'text-emerald-400'
+                        : solverSettings.modelTier === 'cuda-full'
+                          ? 'text-amber-400'
+                          : 'text-cyan-300'
+                    }`}
+                  >
+                    {activeTierTag}
                   </span>
-                  <span aria-hidden="true"> · </span>
-                  <span>{gpuCaps.hasWebGpu ? 'WebGPU + WebGL2' : 'WebGL2'}</span>
+                  <span aria-hidden="true">·</span>
+                  <span className="truncate max-w-[200px]">{gpuCaps.rendererName}</span>
                 </div>
               </div>
 
-              {/* Local NVIDIA CUDA Bridge Config (when selected) */}
-              {solverSettings.engine === 'actionmesh-v2-cuda' && (
+              {/* Lite -> Heavy Model Weight Tier Selector */}
+              <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-800/80 pt-3">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-xs text-slate-400 whitespace-nowrap">Model Tier</span>
+                  <div className="studio-scroll flex items-center gap-1 rounded-lg bg-[#151a23] p-1 overflow-x-auto max-w-full">
+                    {(
+                      [
+                        { id: 'lite', label: 'Lite', hint: '5 MB · Fast', allowOnActionMesh: false },
+                        { id: 'full', label: 'Full', hint: '9 MB · Balanced', allowOnActionMesh: false },
+                        { id: 'heavy', label: 'Heavy', hint: '30 MB · Max Browser', allowOnActionMesh: false },
+                        { id: 'cuda-full', label: 'Full Neural (CUDA)', hint: 'Local GPU', allowOnActionMesh: true },
+                      ] as const
+                    ).map((tier) => {
+                      const disabled =
+                        (solverSettings.engine === 'browser-gpu' && tier.id === 'cuda-full') ||
+                        (solverSettings.engine === 'actionmesh-v2-cuda' && !tier.allowOnActionMesh);
+                      const selected = solverSettings.modelTier === tier.id;
+                      return (
+                        <button
+                          key={tier.id}
+                          type="button"
+                          disabled={disabled}
+                          onClick={() => onUpdateSolver({ modelTier: tier.id })}
+                          className={`flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs transition-colors whitespace-nowrap shrink-0 disabled:opacity-35 ${
+                            selected
+                              ? tier.id === 'cuda-full'
+                                ? 'bg-amber-500/20 text-amber-300 font-medium'
+                                : 'bg-[#222938] text-white font-medium'
+                              : 'text-slate-400 hover:text-slate-200'
+                          }`}
+                        >
+                          <span>{tier.label}</span>
+                          <span className="text-[10px] text-slate-500 font-mono-tabular hidden sm:inline">
+                            {tier.hint}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Contextual Full Model Download Actions */}
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={downloadingModelId !== null}
+                    onClick={() => onDownloadFullModel('google-gnm-v4')}
+                    className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 disabled:opacity-50 ${
+                      cudaStatus.installedModels?.gnmV4
+                        ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
+                        : 'border-cyan-500/40 bg-cyan-500/10 text-cyan-300 hover:bg-cyan-500/20'
+                    }`}
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>
+                      {downloadingModelId === 'google-gnm-v4'
+                        ? 'Downloading GNM v4...'
+                        : cudaStatus.installedModels?.gnmV4
+                          ? 'GNM v4 Installed'
+                          : 'Download Full GNM v4'}
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={downloadingModelId !== null}
+                    onClick={() => onDownloadFullModel('meta-actionmesh-v2')}
+                    className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 disabled:opacity-50 ${
+                      cudaStatus.installedModels?.actionMeshV2
+                        ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
+                        : 'border-amber-500/40 bg-amber-500/10 text-amber-300 hover:bg-amber-500/20'
+                    }`}
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>
+                      {downloadingModelId === 'meta-actionmesh-v2'
+                        ? 'Downloading ActionMesh v2...'
+                        : cudaStatus.installedModels?.actionMeshV2
+                          ? 'ActionMesh v2 Installed'
+                          : 'Download ActionMesh v2'}
+                    </span>
+                  </button>
+                </div>
+              </div>
+
+              {/* Dual-Engine Local NVIDIA CUDA Bridge Config (when Local CUDA tier or Meta ActionMesh v2 is active) */}
+              {(solverSettings.engine === 'actionmesh-v2-cuda' ||
+                solverSettings.modelTier === 'cuda-full' ||
+                cudaStatus.connected) && (
                 <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-800/80 pt-3">
                   <div className="flex flex-wrap items-center gap-2 flex-1 min-w-[260px]">
                     <label htmlFor="cuda-url" className="text-xs text-slate-400 whitespace-nowrap">
-                      CUDA Bridge URL
+                      Dual CUDA Bridge
                     </label>
                     <input
                       id="cuda-url"
                       type="text"
                       value={solverSettings.cudaEndpoint}
                       onChange={(e) => onUpdateSolver({ cudaEndpoint: e.target.value })}
-                      className="flex-1 min-w-[180px] rounded-lg border border-slate-700 bg-[#151a23] px-3 py-1.5 text-xs font-mono-tabular text-slate-100 focus:border-amber-500 focus:outline-none"
+                      className="flex-1 min-w-[170px] rounded-lg border border-slate-700 bg-[#151a23] px-3 py-1.5 text-xs font-mono-tabular text-slate-100 focus:border-amber-500 focus:outline-none"
                     />
                     <button
                       type="button"
@@ -798,15 +1016,15 @@ export function ControlDock(props: ControlDockProps) {
                     <button
                       type="button"
                       onClick={onDownloadCudaScript}
-                      className="flex items-center gap-1.5 rounded-lg bg-amber-500/15 px-3 py-1.5 text-xs font-medium text-amber-300 hover:bg-amber-500/25 whitespace-nowrap shrink-0"
+                      className="flex items-center gap-1.5 rounded-lg border border-slate-700 bg-[#151a23] px-3 py-1.5 text-xs font-medium text-slate-200 hover:text-white whitespace-nowrap shrink-0"
                     >
                       <Download className="w-3.5 h-3.5" />
-                      <span>Download Auto-Install Server</span>
+                      <span>Bridge Script</span>
                     </button>
                     <button
                       type="button"
                       onClick={() => {
-                        navigator.clipboard?.writeText('python actionmesh_v2_bridge.py').catch(() => {});
+                        navigator.clipboard?.writeText('python actionrig_dual_bridge.py').catch(() => {});
                         setCopiedCmd(true);
                         window.setTimeout(() => setCopiedCmd(false), 2000);
                       }}
@@ -825,7 +1043,7 @@ export function ControlDock(props: ControlDockProps) {
                     ) : (
                       <span className="text-slate-400">
                         {cudaStatus.error ||
-                          'Zero manual pip installs: click Download Auto-Install Server and run "python actionmesh_v2_bridge.py" — it auto-creates an isolated venv, detects your NVIDIA GPU, installs CUDA PyTorch + dependencies, and connects here.'}
+                          'Click "Download Full GNM v4" or "Download ActionMesh v2" above to get the self-installing local model downloader & CUDA bridge, then run it on your NVIDIA GPU.'}
                       </span>
                     )}
                   </div>
@@ -833,7 +1051,7 @@ export function ControlDock(props: ControlDockProps) {
               )}
 
               {/* Retargeting Accuracy Sliders & Toggles */}
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 border-t border-slate-800/80 pt-3">
+              <div className="grid grid-cols-1 sm:grid-cols-4 gap-4 border-t border-slate-800/80 pt-3">
                 <div className="space-y-1">
                   <div className="flex justify-between text-xs">
                     <span className="text-slate-400">One-Euro Smoothing</span>
@@ -883,9 +1101,37 @@ export function ControlDock(props: ControlDockProps) {
                     className="studio-slider w-full"
                   />
                 </div>
+
+                <div className="space-y-1">
+                  <div className="flex justify-between text-xs">
+                    <span className="text-slate-400">Face Expression Gain</span>
+                    <span className="font-mono-tabular text-cyan-300">
+                      {Math.round(solverSettings.faceExpressionGain * 100)}%
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0.5}
+                    max={1.6}
+                    step={0.05}
+                    value={solverSettings.faceExpressionGain}
+                    onChange={(e) => onUpdateSolver({ faceExpressionGain: Number(e.target.value) })}
+                    className="studio-slider w-full"
+                  />
+                </div>
               </div>
 
               <div className="flex flex-wrap items-center gap-x-5 gap-y-2 pt-0.5 text-xs text-slate-300">
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={solverSettings.captureFace}
+                    onChange={(e) => onUpdateSolver({ captureFace: e.target.checked })}
+                    className="accent-cyan-400 rounded"
+                  />
+                  <span>Google Face Capture (52 Blendshapes)</span>
+                </label>
+
                 <label className="flex items-center gap-2 cursor-pointer">
                   <input
                     type="checkbox"
@@ -893,7 +1139,7 @@ export function ControlDock(props: ControlDockProps) {
                     onChange={(e) => onUpdateSolver({ poleVectorTwist: e.target.checked })}
                     className="accent-amber-500 rounded"
                   />
-                  <span>3-Axis Twist & Clavicles</span>
+                  <span>3-Axis Twist &amp; Clavicles</span>
                 </label>
 
                 <label className="flex items-center gap-2 cursor-pointer">

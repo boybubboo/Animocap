@@ -33,6 +33,15 @@ export function bakeTakeToAnimationClip(
     quatValues.set(cal.bone.name, []);
   }
 
+  // Collect custom GLB/FBX facial morph target meshes for baking
+  const morphMeshes = take.hasFaceCapture ? solver.getMorphTargetMeshes() : [];
+  const morphValues = new Map<string, { count: number; values: number[] }>();
+  for (const mesh of morphMeshes) {
+    if (mesh.name && mesh.morphTargetInfluences && mesh.morphTargetInfluences.length > 0) {
+      morphValues.set(mesh.name, { count: mesh.morphTargetInfluences.length, values: [] });
+    }
+  }
+
   // Save current pose before baking, reset filters for clean deterministic pass
   solver.resetToRestPose();
 
@@ -54,6 +63,15 @@ export function bakeTakeToAnimationClip(
         hipsPosValues.push(pos.x, pos.y, pos.z);
       }
     }
+
+    for (const mesh of morphMeshes) {
+      const entry = morphValues.get(mesh.name);
+      if (entry && mesh.morphTargetInfluences) {
+        for (let m = 0; m < entry.count; m++) {
+          entry.values.push(mesh.morphTargetInfluences[m] ?? 0);
+        }
+      }
+    }
   }
 
   // Restore pristine bind/rest pose on the rig so GLB export stores clean rest geometry
@@ -68,6 +86,12 @@ export function bakeTakeToAnimationClip(
   for (const [boneName, values] of quatValues.entries()) {
     if (values.length === times.length * 4) {
       tracks.push(new THREE.QuaternionKeyframeTrack(`${boneName}.quaternion`, times, values));
+    }
+  }
+
+  for (const [meshName, entry] of morphValues.entries()) {
+    if (entry.values.length === times.length * entry.count) {
+      tracks.push(new THREE.NumberKeyframeTrack(`${meshName}.morphTargetInfluences`, times, entry.values));
     }
   }
 
@@ -322,9 +346,16 @@ export function exportAnimationClipJson(
   const payload = {
     generator: 'ActionRig Studio',
     source: take.source,
+    engineLabel: take.engineLabel || take.source,
+    hasFaceCapture: Boolean(take.hasFaceCapture),
     fps: targetFps,
     boneMapping: solver.mapping,
     clip: THREE.AnimationClip.toJSON(clip),
+    faceBlendshapeFrames: take.hasFaceCapture
+      ? take.frames
+          .filter((f) => Boolean(f.faceBlendshapes))
+          .map((f) => ({ time: Number(f.time.toFixed(4)), weights: f.faceBlendshapes }))
+      : undefined,
   };
   const safeName = sanitizeFilename(clipName || take.name || 'actionmesh_clip');
   triggerDownload(new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' }), `${safeName}.clip.json`);
@@ -336,7 +367,10 @@ const _qb = new THREE.Quaternion();
 export function sampleInterpolatedFrame(
   take: MotionTake,
   timeSec: number
-): Pick<MotionFrame, 'worldLandmarks' | 'landmarks' | 'jointQuaternions' | 'rootPosition'> {
+): Pick<
+  MotionFrame,
+  'worldLandmarks' | 'landmarks' | 'jointQuaternions' | 'rootPosition' | 'faceBlendshapes' | 'headRotation'
+> {
   const frames = take.frames;
   if (frames.length === 0) return { worldLandmarks: [], landmarks: [] };
   if (frames.length === 1 || timeSec <= frames[0].time) return frames[0];
@@ -402,7 +436,34 @@ export function sampleInterpolatedFrame(
     ];
   }
 
-  return { worldLandmarks, landmarks, jointQuaternions, rootPosition };
+  let faceBlendshapes: MotionFrame['faceBlendshapes'];
+  if (f0.faceBlendshapes || f1.faceBlendshapes) {
+    const aFace = f0.faceBlendshapes;
+    const bFace = f1.faceBlendshapes;
+    faceBlendshapes = {};
+    const keys = new Set<string>([
+      ...(aFace ? Object.keys(aFace) : []),
+      ...(bFace ? Object.keys(bFace) : []),
+    ]);
+    keys.forEach((k) => {
+      const va = aFace?.[k] ?? 0;
+      const vb = bFace?.[k] ?? 0;
+      faceBlendshapes![k] = va + (vb - va) * alpha;
+    });
+  }
+
+  let headRotation: [number, number, number] | undefined;
+  if (f0.headRotation && f1.headRotation) {
+    headRotation = [
+      f0.headRotation[0] + (f1.headRotation[0] - f0.headRotation[0]) * alpha,
+      f0.headRotation[1] + (f1.headRotation[1] - f0.headRotation[1]) * alpha,
+      f0.headRotation[2] + (f1.headRotation[2] - f0.headRotation[2]) * alpha,
+    ];
+  } else {
+    headRotation = f0.headRotation || f1.headRotation;
+  }
+
+  return { worldLandmarks, landmarks, jointQuaternions, rootPosition, faceBlendshapes, headRotation };
 }
 
 export function sampleInterpolatedLandmarks(take: MotionTake, timeSec: number) {

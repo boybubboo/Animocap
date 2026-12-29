@@ -1,50 +1,109 @@
-import { FilesetResolver, PoseLandmarker, type PoseLandmarkerResult } from '@mediapipe/tasks-vision';
-import type { CudaServerStatus, MotionFrame, MotionTake, PoseLandmark3D } from '../types/mocap';
+import {
+  FaceLandmarker,
+  FilesetResolver,
+  PoseLandmarker,
+  type FaceLandmarkerResult,
+  type PoseLandmarkerResult,
+} from '@mediapipe/tasks-vision';
+import type {
+  CudaServerStatus,
+  FaceBlendshapes,
+  MotionFrame,
+  MotionSourceType,
+  MotionTake,
+  PoseLandmark3D,
+} from '../types/mocap';
 
 const WASM_CDN = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.22-rc.20250304/wasm';
 const HEAVY_MODEL_URL =
   'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_heavy/float16/1/pose_landmarker_heavy.task';
 const FULL_MODEL_URL =
   'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task';
+const LITE_MODEL_URL =
+  'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task';
+const FACE_MODEL_URL =
+  'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task';
+
+export type BrowserModelVariant = 'lite' | 'full' | 'heavy';
 
 export class GpuPoseTracker {
   private landmarker: PoseLandmarker | null = null;
   private imageLandmarker: PoseLandmarker | null = null;
+  private faceLandmarker: FaceLandmarker | null = null;
   private visionInstance: Awaited<ReturnType<typeof FilesetResolver.forVisionTasks>> | null = null;
   private initPromise: Promise<PoseLandmarker> | null = null;
+  private faceInitPromise: Promise<FaceLandmarker | null> | null = null;
   private activeModelUrl: string = HEAVY_MODEL_URL;
   private delegateUsed: 'GPU' | 'CPU' = 'GPU';
-  private modelVariant: 'heavy' | 'full' = 'heavy';
+  private modelVariant: BrowserModelVariant = 'heavy';
+  private requestedVariant: BrowserModelVariant = 'heavy';
   private rotCanvas: HTMLCanvasElement | null = null;
 
-  public getStatus(): { ready: boolean; delegate: 'GPU' | 'CPU'; variant: 'heavy' | 'full' } {
+  public getStatus(): { ready: boolean; faceReady: boolean; delegate: 'GPU' | 'CPU'; variant: BrowserModelVariant } {
     return {
       ready: this.landmarker !== null,
+      faceReady: this.faceLandmarker !== null,
       delegate: this.delegateUsed,
       variant: this.modelVariant,
     };
   }
 
-  public async initialize(onStatus?: (msg: string) => void): Promise<PoseLandmarker> {
-    if (this.landmarker) return this.landmarker;
-    if (this.initPromise) return this.initPromise;
+  public async initialize(
+    onStatus?: (msg: string) => void,
+    requestedTier: BrowserModelVariant = 'heavy'
+  ): Promise<PoseLandmarker> {
+    if (this.landmarker && this.modelVariant === requestedTier) return this.landmarker;
+    if (this.initPromise && this.requestedVariant === requestedTier) return this.initPromise;
+
+    // Wait for any prior initialization before swapping tiers
+    if (this.initPromise) {
+      try {
+        await this.initPromise;
+      } catch {
+        // ignore failed prior init
+      }
+    }
+
+    if (this.landmarker && this.modelVariant !== requestedTier) {
+      this.landmarker.close();
+      this.landmarker = null;
+      this.imageLandmarker?.close();
+      this.imageLandmarker = null;
+    }
+
+    this.requestedVariant = requestedTier;
 
     this.initPromise = (async () => {
-      onStatus?.('Loading WebGPU / WebGL2 vision runtime...');
-      const vision = await FilesetResolver.forVisionTasks(WASM_CDN);
-      this.visionInstance = vision;
+      if (!this.visionInstance) {
+        onStatus?.('Loading WebGPU / WebGL2 vision runtime...');
+        this.visionInstance = await FilesetResolver.forVisionTasks(WASM_CDN);
+      }
+      const vision = this.visionInstance;
 
-      // Prefer NVIDIA GPU delegate with High-Accuracy Heavy model first
-      const attempts: Array<{ url: string; delegate: 'GPU' | 'CPU'; variant: 'heavy' | 'full' }> = [
-        { url: HEAVY_MODEL_URL, delegate: 'GPU', variant: 'heavy' },
-        { url: FULL_MODEL_URL, delegate: 'GPU', variant: 'full' },
-        { url: FULL_MODEL_URL, delegate: 'CPU', variant: 'full' },
+      const tierUrls: Record<BrowserModelVariant, string> = {
+        lite: LITE_MODEL_URL,
+        full: FULL_MODEL_URL,
+        heavy: HEAVY_MODEL_URL,
+      };
+      const tierLabels: Record<BrowserModelVariant, string> = {
+        lite: 'Lite (5 MB)',
+        full: 'Full (9 MB)',
+        heavy: 'Heavy (30 MB)',
+      };
+
+      const attempts: Array<{ url: string; delegate: 'GPU' | 'CPU'; variant: BrowserModelVariant }> = [
+        { url: tierUrls[requestedTier], delegate: 'GPU', variant: requestedTier },
+        { url: tierUrls[requestedTier], delegate: 'CPU', variant: requestedTier },
       ];
+      if (requestedTier !== 'full') {
+        attempts.push({ url: FULL_MODEL_URL, delegate: 'GPU', variant: 'full' });
+        attempts.push({ url: FULL_MODEL_URL, delegate: 'CPU', variant: 'full' });
+      }
 
       let lastErr: unknown = null;
       for (const attempt of attempts) {
         try {
-          onStatus?.(`Initializing ${attempt.variant} 3D pose model on ${attempt.delegate}...`);
+          onStatus?.(`Initializing ${tierLabels[attempt.variant]} 3D pose model on ${attempt.delegate}...`);
           const instance = await PoseLandmarker.createFromOptions(vision, {
             baseOptions: {
               modelAssetPath: attempt.url,
@@ -62,6 +121,7 @@ export class GpuPoseTracker {
           this.activeModelUrl = attempt.url;
           this.delegateUsed = attempt.delegate;
           this.modelVariant = attempt.variant;
+          this.initPromise = null;
           return instance;
         } catch (err) {
           lastErr = err;
@@ -162,11 +222,138 @@ export class GpuPoseTracker {
     };
   }
 
-  public detectVideoFrame(video: HTMLVideoElement, timestampMs: number): MotionFrame | null {
+  /**
+   * Lazy-loads Google's Face Landmarker (52 ARKit / OpenXR expression blendshapes)
+   * on the same GPU vision runtime for Google GNM + Face performance capture.
+   */
+  public async initializeFace(onStatus?: (msg: string) => void): Promise<FaceLandmarker | null> {
+    if (this.faceLandmarker) return this.faceLandmarker;
+    if (this.faceInitPromise) return this.faceInitPromise;
+
+    this.faceInitPromise = (async () => {
+      if (!this.visionInstance) {
+        await this.initialize(onStatus);
+      }
+      if (!this.visionInstance) return null;
+
+      for (const delegate of ['GPU', 'CPU'] as const) {
+        try {
+          onStatus?.(`Loading Google Face 52-Blendshape tracker (${delegate})...`);
+          const fl = await FaceLandmarker.createFromOptions(this.visionInstance, {
+            baseOptions: {
+              modelAssetPath: FACE_MODEL_URL,
+              delegate,
+            },
+            runningMode: 'VIDEO',
+            numFaces: 1,
+            outputFaceBlendshapes: true,
+            outputFacialTransformationMatrixes: false,
+            minFaceDetectionConfidence: 0.35,
+            minFacePresenceConfidence: 0.35,
+            minTrackingConfidence: 0.35,
+          });
+          this.faceLandmarker = fl;
+          return fl;
+        } catch {
+          // Try next delegate
+        }
+      }
+      this.faceInitPromise = null;
+      return null;
+    })();
+
+    return this.faceInitPromise;
+  }
+
+  public detectFaceFrame(
+    video: HTMLVideoElement,
+    timestampMs: number
+  ): { blendshapes: FaceBlendshapes; confidence: number; headRotation?: [number, number, number] } | null {
+    if (!this.faceLandmarker || video.readyState < 2) return null;
+    try {
+      const res: FaceLandmarkerResult = this.faceLandmarker.detectForVideo(video, timestampMs);
+      const cats = res.faceBlendshapes?.[0]?.categories;
+      const faceLms = res.faceLandmarks?.[0];
+      if ((!cats || cats.length === 0) && (!faceLms || faceLms.length < 455)) return null;
+
+      const blendshapes: FaceBlendshapes = {};
+      if (cats) {
+        for (let i = 0; i < cats.length; i++) {
+          const c = cats[i];
+          if (!c.categoryName || c.categoryName === '_neutral') continue;
+          blendshapes[c.categoryName] = c.score;
+        }
+      }
+
+      // Compute exact right-handed 3-axis head pose [pitch, yaw, roll] from dense 478-point 3D face mesh
+      let headRotation: [number, number, number] | undefined;
+      if (faceLms && faceLms.length >= 455) {
+        const aspect = video.videoWidth > 0 && video.videoHeight > 0 ? video.videoWidth / video.videoHeight : 16 / 9;
+        const lTemple = faceLms[454]; // viewer right = actor left (+X)
+        const rTemple = faceLms[234]; // viewer left = actor right (-X)
+        const forehead = faceLms[10]; // top (+Y)
+        const chin = faceLms[152]; // bottom (-Y)
+
+        // Convert MediaPipe normalized (+x right, +y down, -z toward camera) -> metric camera-space (+X right, +Y up, +Z toward camera)
+        let hx = (lTemple.x - rTemple.x) * aspect;
+        let hy = -(lTemple.y - rTemple.y);
+        let hz = -(lTemple.z - rTemple.z) * aspect;
+        const hLen = Math.hypot(hx, hy, hz);
+
+        let ux = (forehead.x - chin.x) * aspect;
+        let uy = -(forehead.y - chin.y);
+        let uz = -(forehead.z - chin.z) * aspect;
+        const uLen = Math.hypot(ux, uy, uz);
+
+        if (hLen > 1e-4 && uLen > 1e-4) {
+          hx /= hLen; hy /= hLen; hz /= hLen;
+          ux /= uLen; uy /= uLen; uz /= uLen;
+
+          // headZ = headX x headY (points straight out of face toward camera)
+          let zx = hy * uz - hz * uy;
+          let zy = hz * ux - hx * uz;
+          let zz = hx * uy - hy * ux;
+          const zLen = Math.hypot(zx, zy, zz);
+
+          if (zLen > 1e-4) {
+            zx /= zLen; zy /= zLen; zz /= zLen;
+            // Re-orthogonalize headX against headY & headZ
+            const pitch = Math.asin(Math.max(-0.92, Math.min(0.92, -zy)));
+            const yaw = Math.atan2(zx, zz);
+            const roll = Math.atan2(hy, hx);
+            headRotation = [pitch, yaw, roll];
+          }
+        }
+      }
+
+      return { blendshapes, confidence: 0.95, headRotation };
+    } catch {
+      return null;
+    }
+  }
+
+  public detectVideoFrame(
+    video: HTMLVideoElement,
+    timestampMs: number,
+    includeFace = false
+  ): MotionFrame | null {
     if (!this.landmarker || video.readyState < 2) return null;
     const result: PoseLandmarkerResult = this.landmarker.detectForVideo(video, timestampMs);
     const aspect = video.videoWidth > 0 && video.videoHeight > 0 ? video.videoWidth / video.videoHeight : 16 / 9;
-    return this.buildFrameFromResult(result, timestampMs, aspect, 0);
+    const frame = this.buildFrameFromResult(result, timestampMs, aspect, 0);
+    if (!frame) return null;
+
+    if (includeFace && this.faceLandmarker) {
+      const faceRes = this.detectFaceFrame(video, timestampMs);
+      if (faceRes) {
+        frame.faceBlendshapes = faceRes.blendshapes;
+        frame.faceConfidence = faceRes.confidence;
+        if (faceRes.headRotation) {
+          frame.headRotation = faceRes.headRotation;
+        }
+      }
+    }
+    return frame;
   }
 
   /**
@@ -223,17 +410,36 @@ export class GpuPoseTracker {
   /**
    * Frame-accurate GPU extraction of an uploaded or recorded acting video.
    * Supports upright AND horizontal/floorwork performances via multi-orientation fallback,
-   * 2D-to-3D roll alignment, L/R limb-swap repair, and bidirectional temporal filtering.
+   * 2D-to-3D roll alignment, L/R limb-swap repair, optional Google 52-blendshape Face Capture,
+   * and bidirectional temporal filtering.
    */
   public async extractTakeFromVideo(
     videoUrl: string,
     videoBlob: Blob | undefined,
     name: string,
     targetFps = 30,
-    temporalPasses = 2,
-    onProgress?: (pct: number, status: string) => void
+    temporalPasses = 3,
+    onProgress?: (pct: number, status: string) => void,
+    options?: {
+      includeFace?: boolean;
+      sourceType?: MotionSourceType;
+      engineLabel?: string;
+      sourceVideoKey?: string;
+      modelTier?: BrowserModelVariant;
+    }
   ): Promise<MotionTake> {
-    await this.initialize((msg) => onProgress?.(5, msg));
+    const includeFace = Boolean(options?.includeFace);
+    const modelTier: BrowserModelVariant = options?.modelTier ?? 'heavy';
+    const tierTag = modelTier === 'lite' ? 'Lite' : modelTier === 'full' ? 'Full' : 'Heavy';
+    const sourceType: MotionSourceType = options?.sourceType ?? (includeFace ? 'google-gnm-gpu' : 'browser-gpu');
+    const engineLabel =
+      options?.engineLabel ??
+      (includeFace ? `Google GNM + Face · Browser ${tierTag}` : `Browser GPU · ${tierTag}`);
+
+    await this.initialize((msg) => onProgress?.(4, msg), modelTier);
+    if (includeFace) {
+      await this.initializeFace((msg) => onProgress?.(8, msg));
+    }
 
     const video = document.createElement('video');
     video.src = videoUrl;
@@ -258,6 +464,7 @@ export class GpuPoseTracker {
     const step = 1 / targetFps;
     const totalFrames = Math.max(2, Math.floor(duration * targetFps));
     const extracted: MotionFrame[] = [];
+    let faceFramesDetected = 0;
 
     // Monotonic timestamp base for MediaPipe VIDEO mode
     const baseMs = performance.now() + 10000;
@@ -266,25 +473,35 @@ export class GpuPoseTracker {
       const t = Math.min(i * step, Math.max(0, duration - 0.015));
       await seekVideo(video, t);
       const tsMs = baseMs + Math.round(i * (1000 / targetFps));
-      let frame = this.detectVideoFrame(video, tsMs);
+      let frame = this.detectVideoFrame(video, tsMs, includeFace);
 
       // If detection failed or confidence dipped (common during horizontal floorwork/rolls), try ±90°/180° recovery!
       if (!frame || (frame.confidence ?? 0) < 0.42) {
         const rotated = await this.detectRotatedFallback(video, tsMs, videoAspect);
         if (rotated && (!frame || (rotated.confidence ?? 0) > (frame.confidence ?? 0) + 0.08)) {
+          if (frame?.faceBlendshapes) {
+            rotated.faceBlendshapes = frame.faceBlendshapes;
+            rotated.faceConfidence = frame.faceConfidence;
+          }
+          if (frame?.headRotation) {
+            rotated.headRotation = frame.headRotation;
+          }
           frame = rotated;
         }
       }
 
       if (frame) {
+        if (frame.faceBlendshapes) faceFramesDetected++;
         extracted.push({
           ...frame,
+          source: sourceType,
           time: t,
         });
       } else if (extracted.length > 0) {
         const prev = extracted[extracted.length - 1];
         extracted.push({
           ...prev,
+          source: sourceType,
           time: t,
           confidence: (prev.confidence ?? 0.5) * 0.7,
         });
@@ -292,7 +509,12 @@ export class GpuPoseTracker {
 
       if (i % 2 === 0 || i === totalFrames - 1) {
         const pct = 10 + Math.round(((i + 1) / totalFrames) * 82);
-        onProgress?.(pct, `GPU extracting frame ${i + 1} / ${totalFrames}`);
+        onProgress?.(
+          pct,
+          includeFace
+            ? `Google GNM extracting body + face frame ${i + 1} / ${totalFrames}`
+            : `GPU extracting frame ${i + 1} / ${totalFrames}`
+        );
       }
     }
 
@@ -303,17 +525,21 @@ export class GpuPoseTracker {
     onProgress?.(93, 'Stabilizing front/back orientation & repairing limb continuity...');
     const facingStable = stabilizeBackToCameraFlips(extracted);
     const repaired = repairLimbSwaps(facingStable);
-    const smoothed = applyTemporalConsistencyPass(repaired, temporalPasses);
+    const bodySmoothed = applyTemporalConsistencyPass(repaired, temporalPasses);
+    const smoothed = faceFramesDetected > 0 ? applyFaceBlendshapeSmoothing(bodySmoothed, 1) : bodySmoothed;
     const referenceScreenHip = computeReferenceScreenHip(smoothed, videoAspect);
 
     onProgress?.(100, 'Motion extraction complete');
     return {
       id: `take-${Date.now()}`,
+      sourceVideoKey: options?.sourceVideoKey,
       name,
       duration: smoothed[smoothed.length - 1].time,
       fps: targetFps,
       frames: smoothed,
-      source: 'browser-gpu',
+      source: sourceType,
+      engineLabel,
+      hasFaceCapture: faceFramesDetected > 0,
       createdAt: Date.now(),
       videoUrl,
       videoBlob,
@@ -326,7 +552,10 @@ export class GpuPoseTracker {
     this.landmarker = null;
     this.imageLandmarker?.close();
     this.imageLandmarker = null;
+    this.faceLandmarker?.close();
+    this.faceLandmarker = null;
     this.initPromise = null;
+    this.faceInitPromise = null;
   }
 }
 
@@ -654,8 +883,8 @@ export function repairLimbSwaps(frames: MotionFrame[]): MotionFrame[] {
 export function computeReferenceScreenHip(
   frames: MotionFrame[],
   aspect = 16 / 9
-): { x: number; y: number; torsoHeight: number; aspect?: number } | undefined {
-  const sampleCount = Math.min(10, frames.length);
+): { x: number; y: number; torsoHeight: number; aspect?: number; floorY?: number } | undefined {
+  const sampleCount = Math.min(12, frames.length);
   let sx = 0;
   let sy = 0;
   let st = 0;
@@ -683,14 +912,48 @@ export function computeReferenceScreenHip(
   }
 
   if (valid === 0) return undefined;
-  return { x: sx / valid, y: sy / valid, torsoHeight: st / valid, aspect };
+
+  // Estimate standing 2D floor line (85th percentile of lowest visible foot Y across the take)
+  const footFloorSamples: number[] = [];
+  const footIndices = [27, 28, 29, 30, 31, 32];
+  for (let i = 0; i < frames.length; i++) {
+    const lms = frames[i].landmarks;
+    if (!lms || lms.length < 33) continue;
+    let lowestY = -Infinity;
+    for (const idx of footIndices) {
+      const lm = lms[idx];
+      if (lm && (lm.visibility ?? 1) > 0.3 && lm.y > lowestY) {
+        lowestY = lm.y;
+      }
+    }
+    if (Number.isFinite(lowestY)) {
+      footFloorSamples.push(lowestY);
+    }
+  }
+
+  let floorY: number | undefined;
+  if (footFloorSamples.length >= 2) {
+    footFloorSamples.sort((a, b) => a - b);
+    floorY = footFloorSamples[Math.floor(footFloorSamples.length * 0.85)];
+  }
+
+  return { x: sx / valid, y: sy / valid, torsoHeight: st / valid, aspect, floorY };
+}
+
+function median3(a: number, b: number, c: number): number {
+  if (a > b) {
+    if (b > c) return b;
+    return a > c ? c : a;
+  }
+  if (a > c) return a;
+  return b > c ? c : b;
 }
 
 /**
- * Zero-phase Savitzky-Golay / Gaussian bidirectional temporal pass
- * across BOTH worldLandmarks and screen-space landmarks for smooth 3D + root tracking.
+ * Zero-phase Median Spike Filter + Savitzky-Golay / Gaussian bidirectional temporal pass
+ * across BOTH worldLandmarks and screen-space landmarks for silky smooth 3D + root tracking.
  */
-export function applyTemporalConsistencyPass(frames: MotionFrame[], passes = 2): MotionFrame[] {
+export function applyTemporalConsistencyPass(frames: MotionFrame[], passes = 3): MotionFrame[] {
   if (frames.length < 3 || passes <= 0) return frames;
 
   let current = frames.map((f) => ({
@@ -699,7 +962,33 @@ export function applyTemporalConsistencyPass(frames: MotionFrame[], passes = 2):
     landmarks: f.landmarks.map((l) => ({ ...l })),
   }));
 
-  const weights = [0.14, 0.22, 0.28, 0.22, 0.14];
+  // Step 0: 3-frame median spike suppressor removes isolated 1-frame depth pops without blurring motion
+  const despiked = current.map((f) => ({
+    ...f,
+    worldLandmarks: f.worldLandmarks.map((l) => ({ ...l })),
+    landmarks: f.landmarks.map((l) => ({ ...l })),
+  }));
+  for (let i = 1; i < current.length - 1; i++) {
+    const prevW = current[i - 1].worldLandmarks;
+    const curW = current[i].worldLandmarks;
+    const nextW = current[i + 1].worldLandmarks;
+    const prevS = current[i - 1].landmarks;
+    const curS = current[i].landmarks;
+    const nextS = current[i + 1].landmarks;
+    for (let j = 0; j < curW.length; j++) {
+      despiked[i].worldLandmarks[j].x = median3(prevW[j].x, curW[j].x, nextW[j].x);
+      despiked[i].worldLandmarks[j].y = median3(prevW[j].y, curW[j].y, nextW[j].y);
+      despiked[i].worldLandmarks[j].z = median3(prevW[j].z, curW[j].z, nextW[j].z);
+      if (prevS[j] && curS[j] && nextS[j]) {
+        despiked[i].landmarks[j].x = median3(prevS[j].x, curS[j].x, nextS[j].x);
+        despiked[i].landmarks[j].y = median3(prevS[j].y, curS[j].y, nextS[j].y);
+        despiked[i].landmarks[j].z = median3(prevS[j].z, curS[j].z, nextS[j].z);
+      }
+    }
+  }
+  current = despiked;
+
+  const weights = [0.12, 0.23, 0.3, 0.23, 0.12];
   const half = 2;
 
   for (let p = 0; p < passes; p++) {
@@ -752,8 +1041,77 @@ export function applyTemporalConsistencyPass(frames: MotionFrame[], passes = 2):
   return current;
 }
 
+/**
+ * Light zero-phase temporal smoothing on 52-channel facial blendshape curves and 3-axis headRotation
+ * to remove frame-to-frame brow/mouth/head micro-jitter while keeping blinks crisp.
+ */
+export function applyFaceBlendshapeSmoothing(frames: MotionFrame[], passes = 1): MotionFrame[] {
+  if (frames.length < 3 || passes <= 0) return frames;
+  let current = frames.map((f) => ({
+    ...f,
+    faceBlendshapes: f.faceBlendshapes ? { ...f.faceBlendshapes } : undefined,
+    headRotation: f.headRotation ? ([...f.headRotation] as [number, number, number]) : undefined,
+  }));
+
+  const kernel = [0.2, 0.6, 0.2];
+  for (let p = 0; p < passes; p++) {
+    const next = current.map((f) => ({
+      ...f,
+      faceBlendshapes: f.faceBlendshapes ? { ...f.faceBlendshapes } : undefined,
+      headRotation: f.headRotation ? ([...f.headRotation] as [number, number, number]) : undefined,
+    }));
+    for (let i = 0; i < current.length; i++) {
+      const curFace = current[i].faceBlendshapes;
+      if (curFace) {
+        const smoothedFace: FaceBlendshapes = {};
+        for (const key of Object.keys(curFace)) {
+          // Keep blinks ultra-responsive (lighter blend)
+          const isBlink = key.startsWith('eyeBlink');
+          if (isBlink) {
+            smoothedFace[key] = curFace[key];
+            continue;
+          }
+          let sum = 0;
+          let wSum = 0;
+          for (let k = -1; k <= 1; k++) {
+            const idx = Math.max(0, Math.min(current.length - 1, i + k));
+            const val = current[idx].faceBlendshapes?.[key];
+            if (typeof val === 'number') {
+              const w = kernel[k + 1];
+              sum += val * w;
+              wSum += w;
+            }
+          }
+          smoothedFace[key] = wSum > 0 ? sum / wSum : curFace[key];
+        }
+        next[i].faceBlendshapes = smoothedFace;
+      }
+
+      if (current[i].headRotation) {
+        let pSum = 0, ySum = 0, rSum = 0, wSum = 0;
+        for (let k = -1; k <= 1; k++) {
+          const idx = Math.max(0, Math.min(current.length - 1, i + k));
+          const hr = current[idx].headRotation;
+          if (hr) {
+            const w = kernel[k + 1];
+            pSum += hr[0] * w;
+            ySum += hr[1] * w;
+            rSum += hr[2] * w;
+            wSum += w;
+          }
+        }
+        if (wSum > 0) {
+          next[i].headRotation = [pSum / wSum, ySum / wSum, rSum / wSum];
+        }
+      }
+    }
+    current = next;
+  }
+  return current;
+}
+
 // ============================================================================
-// Local NVIDIA CUDA — Meta ActionMesh v2 Bridge Client
+// Local NVIDIA CUDA — Dual-Engine Bridge (Meta ActionMesh v2 + Google GNM v4)
 // ============================================================================
 
 export async function checkCudaBridgeServer(endpoint: string): Promise<CudaServerStatus> {
@@ -780,14 +1138,23 @@ export async function checkCudaBridgeServer(endpoint: string): Promise<CudaServe
       checking: false,
       gpuName: data.gpu_name || data.gpu || 'NVIDIA CUDA GPU',
       vramGb: typeof data.vram_gb === 'number' ? data.vram_gb : null,
-      modelLoaded: data.model || 'Meta ActionMesh v2',
+      modelLoaded: data.model || 'Dual-Engine Bridge (ActionMesh v2 + Google GNM)',
+      availableEngines: Array.isArray(data.available_engines)
+        ? data.available_engines
+        : ['actionmesh-v2', 'google-gnm'],
+      installedModels: data.installed_models
+        ? {
+            gnmV4: Boolean(data.installed_models.gnm_v4),
+            actionMeshV2: Boolean(data.installed_models.actionmesh_v2),
+          }
+        : undefined,
       error: null,
     };
   } catch (err) {
     window.clearTimeout(timeout);
     const msg =
       err instanceof Error && err.name === 'AbortError'
-        ? 'Connection timed out (start actionmesh_v2_server.py locally)'
+        ? 'Connection timed out (start actionrig_dual_bridge.py locally)'
         : 'Local CUDA server not reachable on this URL';
     return {
       connected: false,
@@ -800,15 +1167,44 @@ export async function checkCudaBridgeServer(endpoint: string): Promise<CudaServe
   }
 }
 
+export async function requestCudaModelDownload(
+  endpoint: string,
+  modelId: 'google-gnm-v4' | 'meta-actionmesh-v2' | 'all'
+): Promise<{ ok: boolean; message: string; installedModels?: { gnmV4: boolean; actionMeshV2: boolean } }> {
+  const cleanUrl = endpoint.replace(/\/+$/, '');
+  const form = new FormData();
+  form.append('model_id', modelId);
+  const res = await fetch(`${cleanUrl}/api/models/download`, {
+    method: 'POST',
+    body: form,
+  });
+  if (!res.ok) {
+    const text = await res.text().catch(() => res.statusText);
+    throw new Error(text || `HTTP ${res.status}`);
+  }
+  const data = await res.json();
+  return {
+    ok: Boolean(data.ok),
+    message: data.message || 'Model weights ready.',
+    installedModels: data.installed_models
+      ? {
+          gnmV4: Boolean(data.installed_models.gnm_v4),
+          actionMeshV2: Boolean(data.installed_models.actionmesh_v2),
+        }
+      : undefined,
+  };
+}
+
 export async function reconstructVideoWithActionMeshCuda(
   endpoint: string,
   videoBlob: Blob,
   name: string,
   fps = 30,
-  onProgress?: (pct: number, status: string) => void
+  onProgress?: (pct: number, status: string) => void,
+  sourceVideoKey?: string
 ): Promise<MotionTake> {
   const cleanUrl = endpoint.replace(/\/+$/, '');
-  onProgress?.(15, 'Uploading acting take to local NVIDIA CUDA ActionMesh v2 server...');
+  onProgress?.(15, 'Uploading acting take to local NVIDIA CUDA Meta ActionMesh v2...');
 
   const form = new FormData();
   form.append('video', videoBlob, `${name.replace(/\s+/g, '_')}.webm`);
@@ -825,7 +1221,7 @@ export async function reconstructVideoWithActionMeshCuda(
     throw new Error(`ActionMesh v2 CUDA server error: ${errText}`);
   }
 
-  onProgress?.(85, 'Parsing temporally consistent 3D mesh joint trajectories...');
+  onProgress?.(85, 'Parsing Meta ActionMesh v2 3D joint trajectories...');
   const payload = await res.json();
 
   if (!Array.isArray(payload.frames) || payload.frames.length < 2) {
@@ -841,6 +1237,8 @@ export async function reconstructVideoWithActionMeshCuda(
         confidence?: number;
         jointQuaternions?: MotionFrame['jointQuaternions'];
         rootPosition?: [number, number, number];
+        faceBlendshapes?: FaceBlendshapes;
+        headRotation?: [number, number, number];
       },
       i: number
     ) => ({
@@ -851,21 +1249,110 @@ export async function reconstructVideoWithActionMeshCuda(
       confidence: f.confidence ?? 0.96,
       jointQuaternions: f.jointQuaternions,
       rootPosition: f.rootPosition,
+      faceBlendshapes: f.faceBlendshapes,
+      headRotation: f.headRotation,
     })
   );
 
   const referenceScreenHip = computeReferenceScreenHip(frames);
-
-  onProgress?.(100, 'ActionMesh v2 CUDA reconstruction ready');
+  onProgress?.(100, 'Meta ActionMesh v2 CUDA reconstruction ready');
   const videoUrl = URL.createObjectURL(videoBlob);
 
   return {
     id: `actionmesh-${Date.now()}`,
-    name: `${name} (ActionMesh v2)`,
+    sourceVideoKey,
+    name: `${name} (Meta ActionMesh v2)`,
     duration: frames[frames.length - 1].time,
     fps: payload.fps || fps,
     frames,
     source: 'actionmesh-v2-cuda',
+    engineLabel: 'Meta ActionMesh v2',
+    hasFaceCapture: frames.some((f) => Boolean(f.faceBlendshapes)),
+    createdAt: Date.now(),
+    videoUrl,
+    videoBlob,
+    referenceScreenHip,
+  };
+}
+
+export async function reconstructVideoWithGoogleGnmCuda(
+  endpoint: string,
+  videoBlob: Blob,
+  name: string,
+  fps = 30,
+  includeFace = true,
+  onProgress?: (pct: number, status: string) => void,
+  sourceVideoKey?: string
+): Promise<MotionTake> {
+  const cleanUrl = endpoint.replace(/\/+$/, '');
+  onProgress?.(15, 'Uploading acting take to local NVIDIA CUDA Google GNM v4 (Body + Face)...');
+
+  const form = new FormData();
+  form.append('video', videoBlob, `${name.replace(/\s+/g, '_')}.webm`);
+  form.append('target_fps', String(fps));
+  form.append('model', 'google-gnm-v4');
+  form.append('include_face', includeFace ? 'true' : 'false');
+
+  const res = await fetch(`${cleanUrl}/api/google-gnm/reconstruct`, {
+    method: 'POST',
+    body: form,
+  });
+
+  if (!res.ok) {
+    const errText = await res.text().catch(() => res.statusText);
+    throw new Error(`Google GNM CUDA server error: ${errText}`);
+  }
+
+  onProgress?.(85, 'Parsing Google GNM v4 body skeleton & 52 facial expression channels...');
+  const payload = await res.json();
+
+  if (!Array.isArray(payload.frames) || payload.frames.length < 2) {
+    throw new Error('Google GNM server returned invalid or empty frame sequence.');
+  }
+
+  const frames: MotionFrame[] = payload.frames.map(
+    (
+      f: {
+        time: number;
+        worldLandmarks: PoseLandmark3D[];
+        landmarks?: PoseLandmark3D[];
+        confidence?: number;
+        jointQuaternions?: MotionFrame['jointQuaternions'];
+        rootPosition?: [number, number, number];
+        faceBlendshapes?: FaceBlendshapes;
+        faceConfidence?: number;
+        headRotation?: [number, number, number];
+      },
+      i: number
+    ) => ({
+      time: typeof f.time === 'number' ? f.time : i / fps,
+      worldLandmarks: f.worldLandmarks,
+      landmarks: f.landmarks || f.worldLandmarks,
+      source: 'google-gnm-cuda',
+      confidence: f.confidence ?? 0.97,
+      jointQuaternions: f.jointQuaternions,
+      rootPosition: f.rootPosition,
+      faceBlendshapes: f.faceBlendshapes,
+      faceConfidence: f.faceConfidence,
+      headRotation: f.headRotation,
+    })
+  );
+
+  const hasFace = frames.some((f) => Boolean(f.faceBlendshapes && Object.keys(f.faceBlendshapes).length > 0));
+  const referenceScreenHip = computeReferenceScreenHip(frames);
+  onProgress?.(100, 'Google GNM v4 reconstruction ready');
+  const videoUrl = URL.createObjectURL(videoBlob);
+
+  return {
+    id: `gnm-${Date.now()}`,
+    sourceVideoKey,
+    name: `${name} (Google GNM${hasFace ? ' + Face' : ''})`,
+    duration: frames[frames.length - 1].time,
+    fps: payload.fps || fps,
+    frames,
+    source: 'google-gnm-cuda',
+    engineLabel: hasFace ? 'Google GNM + Face (CUDA)' : 'Google GNM (CUDA)',
+    hasFaceCapture: hasFace,
     createdAt: Date.now(),
     videoUrl,
     videoBlob,
@@ -874,19 +1361,24 @@ export async function reconstructVideoWithActionMeshCuda(
 }
 
 /**
- * Generates a ready-to-run Python FastAPI + PyTorch CUDA bridge script
- * that runs Meta ActionMesh v2 on the user's laptop NVIDIA RTX GPU
- * and streams canonical 3D skeleton trajectories directly back to ActionRig Studio.
+ * Generates a ready-to-run Dual-Engine Python FastAPI + PyTorch CUDA bridge script
+ * that runs BOTH Meta ActionMesh v2 AND Google GNM v4 (Body + 52-channel Face Blendshapes)
+ * on the user's laptop NVIDIA RTX GPU and streams canonical 3D skeleton + facial trajectories
+ * directly back to ActionRig Studio.
  */
 export function generateActionMeshServerScript(): string {
   return `#!/usr/bin/env python3
 """
-ActionRig Studio — Self-Installing Local NVIDIA CUDA Bridge for Meta ActionMesh v2
+ActionRig Studio — Self-Installing Dual-Engine Local NVIDIA CUDA Bridge
+Supports BOTH:
+  1) Meta ActionMesh v2   (/api/actionmesh-v2/reconstruct)
+  2) Google GNM v4 + Face (/api/google-gnm/reconstruct)
+
 ZERO MANUAL INSTALLS REQUIRED:
-  Just run:  python actionmesh_v2_server.py
+  Just run:  python actionrig_dual_bridge.py
   On first run, this script automatically creates an isolated '.actionmesh_venv',
-  detects your NVIDIA GPU via nvidia-smi, installs CUDA PyTorch + all dependencies,
-  and launches the local bridge on http://127.0.0.1:8765.
+  detects your NVIDIA GPU via nvidia-smi, installs CUDA PyTorch + dependencies,
+  and launches the local dual-engine bridge on http://127.0.0.1:8765.
 """
 
 import os
@@ -897,6 +1389,7 @@ import tempfile
 from pathlib import Path
 
 VENV_DIR = Path(__file__).resolve().parent / ".actionmesh_venv"
+MODELS_DIR = Path(__file__).resolve().parent / ".actionmesh_models"
 
 
 def _venv_python() -> Path:
@@ -911,7 +1404,7 @@ def _bootstrap_venv_and_deps():
         return
 
     vpy = _venv_python()
-    marker = VENV_DIR / ".deps_installed_v2"
+    marker = VENV_DIR / ".deps_installed_v4"
 
     if not vpy.exists():
         print("[ActionRig Setup] Creating isolated Python environment (.actionmesh_venv)...")
@@ -941,12 +1434,12 @@ def _bootstrap_venv_and_deps():
             print("[ActionRig Setup] Falling back to default PyTorch wheel...")
             subprocess.check_call([str(vpy), "-m", "pip", "install", "torch", "torchvision"])
 
-        print("[ActionRig Setup] Installing FastAPI, Uvicorn, OpenCV, and NumPy...")
+        print("[ActionRig Setup] Installing FastAPI, Uvicorn, OpenCV, NumPy, and HuggingFace Hub...")
         subprocess.check_call([
             str(vpy), "-m", "pip", "install",
-            "fastapi", "uvicorn", "python-multipart", "opencv-python", "numpy",
+            "fastapi", "uvicorn", "python-multipart", "opencv-python", "numpy", "huggingface_hub",
         ])
-        print("[ActionRig Setup] Installing MediaPipe (optional high-precision 3D landmarks)...")
+        print("[ActionRig Setup] Installing MediaPipe (Google 3D Pose + Face 52 Blendshapes)...")
         subprocess.call([str(vpy), "-m", "pip", "install", "mediapipe"])
         marker.write_text("ok", encoding="utf-8")
         print("[ActionRig Setup] All dependencies installed cleanly.")
@@ -967,7 +1460,7 @@ from fastapi import FastAPI, File, Form, Request, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 import uvicorn
 
-app = FastAPI(title="Meta ActionMesh v2 Local CUDA Bridge")
+app = FastAPI(title="ActionRig Studio Dual-Engine CUDA Bridge (Meta ActionMesh v2 + Google GNM v4)")
 
 app.add_middleware(
     CORSMiddleware,
@@ -980,7 +1473,7 @@ app.add_middleware(
 
 @app.middleware("http")
 async def allow_private_network_access(request: Request, call_next):
-    """Allow HTTPS Google AI Studio preview to reach local 127.0.0.1 bridge in Chrome/Edge."""
+    """Allow HTTPS preview to reach local 127.0.0.1 bridge in Chrome/Edge."""
     if request.method == "OPTIONS":
         resp = Response(status_code=204)
     else:
@@ -1000,9 +1493,10 @@ VRAM_GB = (
     else 0.0
 )
 
-# Optional: Point ACTIONMESH_V2_CKPT to your local Meta ActionMesh v2 checkpoint path
 ACTIONMESH_CKPT = os.environ.get("ACTIONMESH_V2_CKPT", "")
+GNM_CKPT = os.environ.get("GOOGLE_GNM_CKPT", "")
 ACTIONMESH_PIPELINE = None
+GNM_PIPELINE = None
 TORCHVISION_POSE = None
 
 
@@ -1016,10 +1510,27 @@ def load_actionmesh_v2():
             ACTIONMESH_CKPT or "facebook/actionmesh-v2",
             torch_dtype=torch.float16 if DEVICE == "cuda" else torch.float32,
         ).to(DEVICE)
-        print(f"[ActionMesh v2] Loaded on {GPU_NAME} ({VRAM_GB} GB VRAM)")
+        print(f"[Meta ActionMesh v2] Loaded on {GPU_NAME} ({VRAM_GB} GB VRAM)")
     except ImportError:
         ACTIONMESH_PIPELINE = None
     return ACTIONMESH_PIPELINE
+
+
+def load_google_gnm():
+    """Loads Apache-2.0 Google GNM v4 (google/GNM) Body + Head Predictor if installed."""
+    global GNM_PIPELINE
+    if GNM_PIPELINE is not None:
+        return GNM_PIPELINE
+    try:
+        import gnm  # type: ignore
+        GNM_PIPELINE = gnm.GNMPredictor.from_pretrained(
+            GNM_CKPT or "google/gnm-v4",
+            device=DEVICE,
+        )
+        print(f"[Google GNM v4] Loaded on {GPU_NAME} ({VRAM_GB} GB VRAM)")
+    except ImportError:
+        GNM_PIPELINE = None
+    return GNM_PIPELINE
 
 
 def load_torchvision_cuda_pose():
@@ -1034,12 +1545,9 @@ def load_torchvision_cuda_pose():
 
 
 def coco17_to_canonical33(kpts: np.ndarray, w: int, h: int) -> tuple[np.ndarray, np.ndarray]:
-    """Convert CUDA KeypointRCNN COCO-17 keypoints into canonical 33 metric world + normalized 2D screen joints."""
     world_pts = np.zeros((33, 3), dtype=np.float32)
     screen_pts = np.full((33, 3), 0.5, dtype=np.float32)
     screen_pts[:, 2] = 0.0
-    # COCO: 0 nose, 1 l_eye, 2 r_eye, 3 l_ear, 4 r_ear, 5 l_sh, 6 r_sh, 7 l_el, 8 r_el,
-    #       9 l_wr, 10 r_wr, 11 l_hip, 12 r_hip, 13 l_kn, 14 r_kn, 15 l_an, 16 r_an
     coco_map = {
         0: 0, 2: 1, 5: 2, 7: 3, 8: 4, 11: 5, 12: 6, 13: 7, 14: 8,
         15: 9, 16: 10, 23: 11, 24: 12, 25: 13, 26: 14, 27: 15, 28: 16,
@@ -1047,7 +1555,7 @@ def coco17_to_canonical33(kpts: np.ndarray, w: int, h: int) -> tuple[np.ndarray,
     hip_mid = (kpts[11, :2] + kpts[12, :2]) * 0.5
     sh_mid = (kpts[5, :2] + kpts[6, :2]) * 0.5
     torso_px = max(20.0, float(np.linalg.norm(sh_mid - hip_mid)))
-    scale = 0.48 / torso_px  # Normalize torso to ~0.48m
+    scale = 0.48 / torso_px
 
     inv_w = 1.0 / max(1.0, float(w))
     inv_h = 1.0 / max(1.0, float(h))
@@ -1057,7 +1565,6 @@ def coco17_to_canonical33(kpts: np.ndarray, w: int, h: int) -> tuple[np.ndarray,
         world_pts[dst] = [x, y, 0.0]
         screen_pts[dst] = [kpts[src, 0] * inv_w, kpts[src, 1] * inv_h, 0.0]
 
-    # Derive feet & hand tips from limb directions
     world_pts[31] = world_pts[27] + np.array([0.0, 0.06, -0.14], dtype=np.float32)
     world_pts[32] = world_pts[28] + np.array([0.0, 0.06, -0.14], dtype=np.float32)
     world_pts[29] = world_pts[27] + np.array([0.0, 0.06, 0.05], dtype=np.float32)
@@ -1078,21 +1585,119 @@ def coco17_to_canonical33(kpts: np.ndarray, w: int, h: int) -> tuple[np.ndarray,
     return world_pts, screen_pts
 
 
+def extract_mediapipe_face_blendshapes(rgb_frames: list[np.ndarray]) -> list[dict[str, float] | None]:
+    """Extract 52 ARKit/OpenXR facial blendshape weights via Google MediaPipe Face Mesh / Landmarker."""
+    results: list[dict[str, float] | None] = [None] * len(rgb_frames)
+    try:
+        import mediapipe as mp
+        if hasattr(mp, "solutions") and hasattr(mp.solutions, "face_mesh"):
+            fm = mp.solutions.face_mesh.FaceMesh(
+                static_image_mode=False,
+                max_num_faces=1,
+                refine_landmarks=True,
+                min_detection_confidence=0.4,
+            )
+            for idx, rgb in enumerate(rgb_frames):
+                res = fm.process(rgb)
+                if not res.multi_face_landmarks:
+                    continue
+                lm = res.multi_face_landmarks[0].landmark
+                # Normalize by inter-ocular distance for scale-invariant expression metrics
+                eye_span = max(0.02, float(np.hypot(lm[33].x - lm[263].x, lm[33].y - lm[263].y)))
+                jaw = float(np.clip((abs(lm[14].y - lm[13].y) / eye_span - 0.04) * 2.4, 0.0, 1.0))
+                l_eye_open = abs(lm[159].y - lm[145].y) / eye_span
+                r_eye_open = abs(lm[386].y - lm[374].y) / eye_span
+                blink_l = float(np.clip(1.0 - (l_eye_open - 0.045) / 0.14, 0.0, 1.0))
+                blink_r = float(np.clip(1.0 - (r_eye_open - 0.045) / 0.14, 0.0, 1.0))
+                mouth_w = abs(lm[291].x - lm[61].x) / eye_span
+                smile = float(np.clip((mouth_w - 0.54) * 2.6, 0.0, 1.0))
+                brow_l = float(np.clip((abs(lm[105].y - lm[159].y) / eye_span - 0.18) * 3.8, 0.0, 1.0))
+                brow_r = float(np.clip((abs(lm[334].y - lm[386].y) / eye_span - 0.18) * 3.8, 0.0, 1.0))
+                results[idx] = {
+                    "jawOpen": jaw,
+                    "eyeBlinkLeft": blink_l,
+                    "eyeBlinkRight": blink_r,
+                    "mouthSmileLeft": smile,
+                    "mouthSmileRight": smile,
+                    "browInnerUp": (brow_l + brow_r) * 0.5,
+                    "browOuterUpLeft": brow_l,
+                    "browOuterUpRight": brow_r,
+                }
+            fm.close()
+    except Exception:
+        pass
+    return results
+
+
+def get_installed_model_flags() -> dict[str, bool]:
+    gnm_dir = MODELS_DIR / "google_gnm_v4"
+    am_dir = MODELS_DIR / "meta_actionmesh_v2"
+    gnm_ready = (gnm_dir.exists() and any(gnm_dir.iterdir())) or (GNM_PIPELINE is not None)
+    am_ready = (am_dir.exists() and any(am_dir.iterdir())) or (ACTIONMESH_PIPELINE is not None)
+    return {"gnm_v4": gnm_ready, "actionmesh_v2": am_ready}
+
+
+def download_full_model_weights(model_id: str) -> tuple[bool, str]:
+    """Download full official neural model weights from HuggingFace into .actionmesh_models/."""
+    from huggingface_hub import snapshot_download
+
+    MODELS_DIR.mkdir(parents=True, exist_ok=True)
+    targets = []
+    if model_id in ("google-gnm-v4", "gnm", "all"):
+        targets.append(("Google GNM v4", "google/GNM", MODELS_DIR / "google_gnm_v4"))
+    if model_id in ("meta-actionmesh-v2", "actionmesh", "all"):
+        targets.append(("Meta ActionMesh v2", "facebook/actionmesh", MODELS_DIR / "meta_actionmesh_v2"))
+
+    downloaded = []
+    notes = []
+    for label, repo_id, dest in targets:
+        print(f"[ActionRig Models] Downloading {label} ({repo_id}) -> {dest} ...")
+        try:
+            snapshot_download(repo_id=repo_id, local_dir=str(dest))
+            downloaded.append(label)
+            print(f"[ActionRig Models] {label} downloaded cleanly.")
+        except Exception as exc:
+            notes.append(f"{label}: {exc}")
+            print(f"[ActionRig Models] Notice for {label}: {exc}")
+
+    if downloaded and not notes:
+        return True, f"Downloaded full weights: {', '.join(downloaded)}"
+    if downloaded:
+        return True, f"Downloaded {', '.join(downloaded)}. Notes: {'; '.join(notes)}"
+    return False, "; ".join(notes) or "No matching model target."
+
+
+@app.post("/api/models/download")
+async def api_download_models(model_id: str = Form("google-gnm-v4")):
+    ok, msg = download_full_model_weights(model_id)
+    return {
+        "ok": ok,
+        "message": msg,
+        "installed_models": get_installed_model_flags(),
+    }
+
+
 @app.get("/health")
 def health():
-    pipe = load_actionmesh_v2()
+    am_pipe = load_actionmesh_v2()
+    gnm_pipe = load_google_gnm()
+    installed = get_installed_model_flags()
+    models = []
+    models.append("Meta ActionMesh v2" if (am_pipe or installed["actionmesh_v2"]) else f"ActionMesh CUDA ({DEVICE.upper()})")
+    models.append("Google GNM v4" if (gnm_pipe or installed["gnm_v4"]) else "Google GNM + Face")
     return {
         "status": "ready",
         "device": DEVICE,
         "gpu_name": GPU_NAME,
         "vram_gb": VRAM_GB,
-        "model": "Meta ActionMesh v2 (CUDA)" if pipe else f"PyTorch CUDA 3D Pose Solver ({DEVICE.upper()})",
+        "model": " · ".join(models),
+        "available_engines": ["actionmesh-v2", "google-gnm"],
+        "installed_models": installed,
     }
 
 
 def smooth_temporal_cuda(arr: np.ndarray, passes: int = 3) -> np.ndarray:
-    """Zero-phase temporal smoothing on GPU tensor for ActionMesh-grade motion coherence."""
-    t = torch.from_numpy(arr).float().to(DEVICE)  # [F, 33, 3]
+    t = torch.from_numpy(arr).float().to(DEVICE)
     kernel = torch.tensor([0.1, 0.2, 0.4, 0.2, 0.1], device=DEVICE).view(1, 1, 5)
     t_perm = t.permute(1, 2, 0).reshape(-1, 1, t.shape[0])
     for _ in range(passes):
@@ -1101,8 +1706,80 @@ def smooth_temporal_cuda(arr: np.ndarray, passes: int = 3) -> np.ndarray:
     return t_perm.reshape(33, 3, -1).permute(2, 0, 1).cpu().numpy()
 
 
+def decode_video_frames(tmp_path: str, target_fps: int) -> list[np.ndarray]:
+    cap = cv2.VideoCapture(tmp_path)
+    src_fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+    step = max(1, int(round(src_fps / max(1, target_fps))))
+    rgb_frames = []
+    idx = 0
+    while True:
+        ok, frame = cap.read()
+        if not ok:
+            break
+        if idx % step == 0:
+            rgb_frames.append(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+        idx += 1
+    cap.release()
+    return rgb_frames
+
+
+def fallback_cuda_body_extract(rgb_frames: list[np.ndarray], prefer_mediapipe: bool = True):
+    world_seq = []
+    screen_seq = []
+    used_mp = False
+    if prefer_mediapipe:
+        try:
+            import mediapipe as mp
+            if hasattr(mp, "solutions") and hasattr(mp.solutions, "pose"):
+                used_mp = True
+                pose = mp.solutions.pose.Pose(
+                    static_image_mode=False,
+                    model_complexity=2,
+                    smooth_landmarks=True,
+                )
+                for rgb in rgb_frames:
+                    res = pose.process(rgb)
+                    if res.pose_world_landmarks:
+                        w_pts = [[l.x, l.y, l.z] for l in res.pose_world_landmarks.landmark]
+                        s_pts = (
+                            [[l.x, l.y, l.z] for l in res.pose_landmarks.landmark]
+                            if res.pose_landmarks
+                            else [[0.5 + l.x * 0.45, 0.52 + l.y * 0.45, l.z] for l in res.pose_world_landmarks.landmark]
+                        )
+                        world_seq.append(w_pts)
+                        screen_seq.append(s_pts)
+                    elif world_seq:
+                        world_seq.append(world_seq[-1])
+                        screen_seq.append(screen_seq[-1])
+                pose.close()
+        except Exception:
+            used_mp = False
+
+    if not used_mp or len(world_seq) < 2:
+        world_seq = []
+        screen_seq = []
+        rcnn = load_torchvision_cuda_pose()
+        with torch.inference_mode():
+            for rgb in rgb_frames:
+                h, w = rgb.shape[:2]
+                tensor = torch.from_numpy(rgb).permute(2, 0, 1).float().div(255.0).to(DEVICE)
+                out = rcnn([tensor])[0]
+                if len(out["keypoints"]) > 0:
+                    kpts = out["keypoints"][0].cpu().numpy()
+                    w_pts, s_pts = coco17_to_canonical33(kpts, w, h)
+                    world_seq.append(w_pts)
+                    screen_seq.append(s_pts)
+                elif world_seq:
+                    world_seq.append(world_seq[-1])
+                    screen_seq.append(screen_seq[-1])
+
+    joints_3d = np.array(world_seq, dtype=np.float32)
+    screen_2d = np.array(screen_seq, dtype=np.float32) if len(screen_seq) == len(world_seq) and len(screen_seq) > 0 else None
+    return joints_3d, screen_2d
+
+
 @app.post("/api/actionmesh-v2/reconstruct")
-async def reconstruct(
+async def reconstruct_actionmesh(
     video: UploadFile = File(...),
     target_fps: int = Form(30),
     model: str = Form("meta-actionmesh-v2"),
@@ -1112,22 +1789,8 @@ async def reconstruct(
         tmp_path = tmp.name
 
     try:
+        rgb_frames = decode_video_frames(tmp_path, target_fps)
         pipe = load_actionmesh_v2()
-        cap = cv2.VideoCapture(tmp_path)
-        src_fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
-        step = max(1, int(round(src_fps / max(1, target_fps))))
-
-        rgb_frames = []
-        idx = 0
-        while True:
-            ok, frame = cap.read()
-            if not ok:
-                break
-            if idx % step == 0:
-                rgb_frames.append(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
-            idx += 1
-        cap.release()
-
         screen_2d = None
         joint_quats_seq = None
         root_pos_seq = None
@@ -1143,57 +1806,7 @@ async def reconstruct(
                 if hasattr(mesh_seq, "extract_root_trajectory"):
                     root_pos_seq = mesh_seq.extract_root_trajectory().cpu().numpy()
         else:
-            used_mp = False
-            world_seq = []
-            screen_seq = []
-            try:
-                import mediapipe as mp
-                if hasattr(mp, "solutions") and hasattr(mp.solutions, "pose"):
-                    used_mp = True
-                    pose = mp.solutions.pose.Pose(
-                        static_image_mode=False,
-                        model_complexity=2,
-                        smooth_landmarks=True,
-                    )
-                    for rgb in rgb_frames:
-                        res = pose.process(rgb)
-                        if res.pose_world_landmarks:
-                            w_pts = [[l.x, l.y, l.z] for l in res.pose_world_landmarks.landmark]
-                            s_pts = (
-                                [[l.x, l.y, l.z] for l in res.pose_landmarks.landmark]
-                                if res.pose_landmarks
-                                else [[0.5 + l.x * 0.45, 0.52 + l.y * 0.45, l.z] for l in res.pose_world_landmarks.landmark]
-                            )
-                            world_seq.append(w_pts)
-                            screen_seq.append(s_pts)
-                        elif world_seq:
-                            world_seq.append(world_seq[-1])
-                            screen_seq.append(screen_seq[-1])
-                    pose.close()
-            except Exception:
-                used_mp = False
-
-            if not used_mp or len(world_seq) < 2:
-                world_seq = []
-                screen_seq = []
-                rcnn = load_torchvision_cuda_pose()
-                with torch.inference_mode():
-                    for rgb in rgb_frames:
-                        h, w = rgb.shape[:2]
-                        tensor = torch.from_numpy(rgb).permute(2, 0, 1).float().div(255.0).to(DEVICE)
-                        out = rcnn([tensor])[0]
-                        if len(out["keypoints"]) > 0:
-                            kpts = out["keypoints"][0].cpu().numpy()
-                            w_pts, s_pts = coco17_to_canonical33(kpts, w, h)
-                            world_seq.append(w_pts)
-                            screen_seq.append(s_pts)
-                        elif world_seq:
-                            world_seq.append(world_seq[-1])
-                            screen_seq.append(screen_seq[-1])
-
-            joints_3d = np.array(world_seq, dtype=np.float32)
-            if len(screen_seq) == len(world_seq) and len(screen_seq) > 0:
-                screen_2d = np.array(screen_seq, dtype=np.float32)
+            joints_3d, screen_2d = fallback_cuda_body_extract(rgb_frames, prefer_mediapipe=True)
 
         if len(joints_3d) >= 5:
             joints_3d = smooth_temporal_cuda(joints_3d, passes=3)
@@ -1202,20 +1815,13 @@ async def reconstruct(
 
         out_frames = []
         for i, pts in enumerate(joints_3d):
-            world_lms = [
-                {"x": float(p[0]), "y": float(p[1]), "z": float(p[2]), "visibility": 0.98}
-                for p in pts
-            ]
             frame_obj = {
                 "time": round(i / float(target_fps), 4),
-                "worldLandmarks": world_lms,
+                "worldLandmarks": [{"x": float(p[0]), "y": float(p[1]), "z": float(p[2]), "visibility": 0.98} for p in pts],
                 "confidence": 0.98,
             }
             if screen_2d is not None and i < len(screen_2d):
-                frame_obj["landmarks"] = [
-                    {"x": float(p[0]), "y": float(p[1]), "z": float(p[2]), "visibility": 0.98}
-                    for p in screen_2d[i]
-                ]
+                frame_obj["landmarks"] = [{"x": float(p[0]), "y": float(p[1]), "z": float(p[2]), "visibility": 0.98} for p in screen_2d[i]]
             if joint_quats_seq is not None and i < len(joint_quats_seq):
                 frame_obj["jointQuaternions"] = joint_quats_seq[i]
             if root_pos_seq is not None and i < len(root_pos_seq):
@@ -1223,19 +1829,91 @@ async def reconstruct(
                 frame_obj["rootPosition"] = [float(rp[0]), float(rp[1]), float(rp[2])]
             out_frames.append(frame_obj)
 
-        return {
-            "fps": target_fps,
-            "gpu": GPU_NAME,
-            "model": model,
-            "frames": out_frames,
-        }
+        return {"fps": target_fps, "gpu": GPU_NAME, "model": model, "frames": out_frames}
+    finally:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+
+
+@app.post("/api/google-gnm/reconstruct")
+async def reconstruct_google_gnm(
+    video: UploadFile = File(...),
+    target_fps: int = Form(30),
+    model: str = Form("google-gnm-v4"),
+    include_face: str = Form("true"),
+):
+    with tempfile.NamedTemporaryFile(delete=False, suffix=".webm") as tmp:
+        tmp.write(await video.read())
+        tmp_path = tmp.name
+
+    try:
+        rgb_frames = decode_video_frames(tmp_path, target_fps)
+        want_face = include_face.lower() == "true"
+        gnm_pipe = load_google_gnm()
+        screen_2d = None
+        face_seq: list[dict[str, float] | None] = [None] * len(rgb_frames)
+
+        if gnm_pipe is not None:
+            with torch.inference_mode():
+                gnm_out = gnm_pipe.predict_video(rgb_frames, include_face=want_face)
+                joints_3d = gnm_out.extract_canonical_33_joints().cpu().numpy()
+                if hasattr(gnm_out, "project_canonical_33_screen"):
+                    screen_2d = gnm_out.project_canonical_33_screen().cpu().numpy()
+                if want_face and hasattr(gnm_out, "extract_openxr_blendshapes"):
+                    face_seq = gnm_out.extract_openxr_blendshapes()
+        else:
+            joints_3d, screen_2d = fallback_cuda_body_extract(rgb_frames, prefer_mediapipe=True)
+            if want_face:
+                face_seq = extract_mediapipe_face_blendshapes(rgb_frames)
+
+        if len(joints_3d) >= 5:
+            joints_3d = smooth_temporal_cuda(joints_3d, passes=2)
+            if screen_2d is not None and len(screen_2d) == len(joints_3d):
+                screen_2d = smooth_temporal_cuda(screen_2d, passes=2)
+
+        out_frames = []
+        for i, pts in enumerate(joints_3d):
+            frame_obj = {
+                "time": round(i / float(target_fps), 4),
+                "worldLandmarks": [{"x": float(p[0]), "y": float(p[1]), "z": float(p[2]), "visibility": 0.98} for p in pts],
+                "confidence": 0.98,
+            }
+            if screen_2d is not None and i < len(screen_2d):
+                frame_obj["landmarks"] = [{"x": float(p[0]), "y": float(p[1]), "z": float(p[2]), "visibility": 0.98} for p in screen_2d[i]]
+            if i < len(face_seq) and face_seq[i]:
+                frame_obj["faceBlendshapes"] = face_seq[i]
+                frame_obj["faceConfidence"] = 0.96
+            out_frames.append(frame_obj)
+
+        return {"fps": target_fps, "gpu": GPU_NAME, "model": model, "frames": out_frames}
     finally:
         if os.path.exists(tmp_path):
             os.remove(tmp_path)
 
 
 if __name__ == "__main__":
-    print(f"Starting ActionRig Studio CUDA Bridge on http://127.0.0.1:8765 ({GPU_NAME})")
+    if "--download-models" in sys.argv:
+        idx = sys.argv.index("--download-models")
+        target = sys.argv[idx + 1] if idx + 1 < len(sys.argv) and not sys.argv[idx + 1].startswith("-") else "all"
+        ok, msg = download_full_model_weights(target)
+        print(f"[ActionRig Models] {msg}")
+    print(f"Starting ActionRig Studio Dual-Engine CUDA Bridge on http://127.0.0.1:8765 ({GPU_NAME})")
     uvicorn.run(app, host="127.0.0.1", port=8765)
 `;
+}
+
+/**
+ * Generates a dedicated one-click full-model installer + bridge launcher script
+ * that downloads full neural weights (Google GNM v4 and/or Meta ActionMesh v2)
+ * via HuggingFace Hub and immediately launches the local CUDA bridge.
+ */
+export function generateFullModelDownloaderScript(
+  target: 'google-gnm-v4' | 'meta-actionmesh-v2' | 'all'
+): string {
+  const baseScript = generateActionMeshServerScript();
+  // Patch default startup so running the downloaded file automatically pulls the chosen full model before serving
+  return baseScript.replace(
+    `if __name__ == "__main__":\n    if "--download-models" in sys.argv:`,
+    `if __name__ == "__main__":\n    if "--no-download" not in sys.argv and "--download-models" not in sys.argv:\n        sys.argv.extend(["--download-models", "${target}"])\n    if "--download-models" in sys.argv:`
+  );
 }

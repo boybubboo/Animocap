@@ -50,7 +50,15 @@ export interface PoseLandmark3D {
   visibility?: number;
 }
 
-export type MotionSourceType = 'browser-gpu' | 'actionmesh-v2-cuda' | 'preset';
+export type MotionSourceType =
+  | 'browser-gpu'
+  | 'actionmesh-v2-cuda'
+  | 'google-gnm-gpu'
+  | 'google-gnm-cuda'
+  | 'preset';
+
+/** Canonical ARKit / OpenXR facial blendshape weights (0..1) */
+export type FaceBlendshapes = Record<string, number>;
 
 export interface MotionFrame {
   time: number;
@@ -58,24 +66,31 @@ export interface MotionFrame {
   worldLandmarks: PoseLandmark3D[]; // Metric 3D world landmarks (meters, hip-centered)
   source: MotionSourceType;
   confidence?: number;
-  // Optional native 6-DoF rotations & global root translation from Meta ActionMesh v2 / SMPL-X CUDA bridge
+  // Optional native 6-DoF rotations & global root translation from Meta ActionMesh v2 / SMPL-X / GNM CUDA bridge
   jointQuaternions?: Partial<Record<CanonicalBoneId, [number, number, number, number]>>;
   rootPosition?: [number, number, number];
+  // Optional 52 ARKit / OpenXR facial blendshapes, confidence & 6-DoF head rotation [pitch, yaw, roll] rad
+  faceBlendshapes?: FaceBlendshapes;
+  faceConfidence?: number;
+  headRotation?: [number, number, number];
 }
 
 export interface MotionTake {
   id: string;
   assetId?: string;
+  sourceVideoKey?: string; // Shared key linking takes extracted from the same source video for 1-click compare
   name: string;
   duration: number;
   fps: number;
   frames: MotionFrame[];
   source: MotionSourceType;
+  engineLabel?: string;
+  hasFaceCapture?: boolean;
   createdAt: number;
   videoUrl?: string;
   videoBlob?: Blob;
-  // Baseline screen-space calibration computed from first clear standing frames
-  referenceScreenHip?: { x: number; y: number; torsoHeight: number; aspect?: number };
+  // Baseline screen-space calibration computed from clear standing frames (including 2D floor line)
+  referenceScreenHip?: { x: number; y: number; torsoHeight: number; aspect?: number; floorY?: number };
 }
 
 export interface UploadedAssetMeta {
@@ -99,10 +114,15 @@ export interface GpuCapabilities {
   maxTextureSize: number;
 }
 
-export type SolverEngineMode = 'browser-gpu' | 'actionmesh-v2-cuda';
+export type SolverEngineMode = 'google-gnm' | 'actionmesh-v2-cuda' | 'browser-gpu';
+
+export type ModelQualityTier = 'lite' | 'full' | 'heavy' | 'cuda-full';
+
+export type CompareMode = 'off' | 'side-by-side' | 'ghost';
 
 export interface SolverSettings {
   engine: SolverEngineMode;
+  modelTier: ModelQualityTier; // Lite -> Full -> Heavy (Browser GPU) -> Local CUDA Full Neural
   cudaEndpoint: string;
   smoothing: number; // 0 to 1 (One-Euro temporal smoothing intensity)
   footLock: boolean;
@@ -110,10 +130,12 @@ export interface SolverSettings {
   armOffsetDeg: number; // -25 to +25 deg shoulder fine-tune
   mirror: boolean;
   restPoseMode: 'auto' | 't-pose' | 'a-pose';
-  temporalConsistency: number; // 0 to 1 ActionMesh temporal stability blend
+  temporalConsistency: number; // 0 to 1 temporal stability blend
   poleVectorTwist: boolean; // Full 3-axis swing-twist + clavicle + wrist/foot plane solving
   globalRootTracking: boolean; // Fuse screen-space hip travel & apparent scale for walking/crouching/jumping
   backFacingStabilizer: boolean; // Prevent 180-deg front/back flips when standing still with back to camera
+  captureFace: boolean; // Capture 52 ARKit/OpenXR facial blendshapes with Google GNM engine
+  faceExpressionGain: number; // 0.5 to 1.6 facial expression intensity multiplier
 }
 
 export interface RigInfo {
@@ -127,9 +149,11 @@ export interface RigInfo {
   detectedStandard: string;
   detectedRestPose: 'T-Pose' | 'A-Pose';
   boneNames: string[];
+  morphTargetCount: number;
+  hasFacialMorphs: boolean;
 }
 
-export type CameraPreset = 'front' | 'three-quarter' | 'side' | 'upper-body';
+export type CameraPreset = 'front' | 'three-quarter' | 'side' | 'upper-body' | 'face';
 
 export interface CudaServerStatus {
   connected: boolean;
@@ -137,5 +161,10 @@ export interface CudaServerStatus {
   gpuName: string | null;
   vramGb: number | null;
   modelLoaded: string | null;
+  availableEngines?: string[];
+  installedModels?: {
+    gnmV4: boolean;
+    actionMeshV2: boolean;
+  };
   error: string | null;
 }

@@ -6,7 +6,7 @@ import * as THREE from 'three';
  * sculptural mannequin assemblies attached to each bone.
  * Feet soles rest flush on y = 0.0 in T-pose.
  */
-export function buildStudioActorRig(): {
+export function buildStudioActorRig(accentHex = 0xd98218): {
   root: THREE.Group;
   bones: THREE.Bone[];
   skeletonRoot: THREE.Bone;
@@ -35,16 +35,32 @@ export function buildStudioActorRig(): {
     metalness: 0.9,
   });
 
+  const accentColor = new THREE.Color(accentHex);
+  const accentEmissive = accentColor.clone().multiplyScalar(0.25);
   const amberTrimMat = new THREE.MeshPhysicalMaterial({
-    color: 0xd98218,
+    color: accentColor,
     roughness: 0.28,
     metalness: 0.62,
-    emissive: 0x2a1400,
-    emissiveIntensity: 0.35,
+    emissive: accentEmissive,
+    emissiveIntensity: 0.45,
+  });
+
+  const opticGlowMat = new THREE.MeshStandardMaterial({
+    color: accentHex === 0xd98218 ? 0xfbbf24 : 0x38bdf8,
+    emissive: accentHex === 0xd98218 ? 0xf59e0b : 0x06b6d4,
+    emissiveIntensity: 1.15,
+    roughness: 0.2,
+    metalness: 0.1,
+  });
+
+  const pupilMat = new THREE.MeshStandardMaterial({
+    color: 0x090d14,
+    roughness: 0.15,
+    metalness: 0.3,
   });
 
   const visorGlassMat = new THREE.MeshPhysicalMaterial({
-    color: 0x101824,
+    color: 0x0d131d,
     roughness: 0.08,
     metalness: 0.35,
     clearcoat: 1.0,
@@ -274,15 +290,10 @@ export function buildStudioActorRig(): {
     g.add(cranium);
 
     // Curved optical visor facing +Z
-    const visorGeo = new THREE.CylinderGeometry(0.082, 0.078, 0.056, 24, 1, false, -Math.PI * 0.34, Math.PI * 0.68);
+    const visorGeo = new THREE.CylinderGeometry(0.082, 0.078, 0.064, 24, 1, false, -Math.PI * 0.36, Math.PI * 0.72);
     const visor = new THREE.Mesh(visorGeo, visorGlassMat);
     visor.position.set(0, 0.112, 0.015);
     g.add(visor);
-
-    // Forehead center marker (helps read head pitch/yaw clearly)
-    const browAccent = new THREE.Mesh(new THREE.BoxGeometry(0.036, 0.009, 0.012), amberTrimMat);
-    browAccent.position.set(0, 0.152, 0.09);
-    g.add(browAccent);
 
     // Acoustic ear pods
     for (const side of [-1, 1]) {
@@ -292,10 +303,85 @@ export function buildStudioActorRig(): {
       g.add(ear);
     }
 
-    // Jaw contour guard
-    const jaw = new THREE.Mesh(new THREE.BoxGeometry(0.068, 0.032, 0.05), darkCarbonMat);
-    jaw.position.set(0, 0.035, 0.055);
-    g.add(jaw);
+    // Precision-machined articulated facial expression assembly (driven by 52 ARKit/OpenXR blendshapes)
+    const faceRig = new THREE.Group();
+    faceRig.name = 'StudioFaceRig';
+
+    // Articulated Left (+X) and Right (-X) Brow Bars
+    const browGeo = new THREE.BoxGeometry(0.032, 0.007, 0.01);
+    const browL = new THREE.Mesh(browGeo, amberTrimMat);
+    browL.name = 'FaceBrowL';
+    browL.position.set(0.026, 0.144, 0.091);
+    browL.rotation.y = 0.24;
+    faceRig.add(browL);
+
+    const browR = new THREE.Mesh(browGeo, amberTrimMat);
+    browR.name = 'FaceBrowR';
+    browR.position.set(-0.026, 0.144, 0.091);
+    browR.rotation.y = -0.24;
+    faceRig.add(browR);
+
+    // Luminous Optical Eye Apertures + Gaze Pupils (scale Y for blinks/wide, offset pupil for gaze)
+    const makeEye = (name: string, pupilName: string, side: 1 | -1) => {
+      const eyeGroup = new THREE.Group();
+      eyeGroup.name = name;
+      eyeGroup.position.set(side * 0.026, 0.116, 0.093);
+      eyeGroup.rotation.y = side * 0.24;
+
+      const iris = new THREE.Mesh(new THREE.CapsuleGeometry(0.0072, 0.01, 6, 12), opticGlowMat);
+      iris.rotation.z = Math.PI / 2;
+      iris.scale.set(1, 0.72, 0.45);
+      eyeGroup.add(iris);
+
+      const pupil = new THREE.Mesh(new THREE.SphereGeometry(0.0042, 10, 10), pupilMat);
+      pupil.name = pupilName;
+      pupil.position.set(0, 0, 0.0042);
+      pupil.scale.set(1, 1, 0.45);
+      eyeGroup.add(pupil);
+
+      return eyeGroup;
+    };
+
+    faceRig.add(makeEye('FaceEyeL', 'FacePupilL', 1));
+    faceRig.add(makeEye('FaceEyeR', 'FacePupilR', -1));
+
+    // Articulated Jaw Pivot & Expressive Mouth Plate
+    const jawPivot = new THREE.Group();
+    jawPivot.name = 'FaceJaw';
+    jawPivot.position.set(0, 0.056, 0.036);
+
+    const jawGuard = new THREE.Mesh(new THREE.BoxGeometry(0.066, 0.03, 0.048), darkCarbonMat);
+    jawGuard.position.set(0, -0.022, 0.022);
+    jawPivot.add(jawGuard);
+
+    // Lower expressive mouth lip bar attached to jaw
+    const lowerLip = new THREE.Mesh(new THREE.BoxGeometry(0.036, 0.0055, 0.008), amberTrimMat);
+    lowerLip.name = 'FaceMouthLower';
+    lowerLip.position.set(0, -0.004, 0.048);
+    jawPivot.add(lowerLip);
+
+    faceRig.add(jawPivot);
+
+    // Upper mouth lip bar + smile/frown corner actuators
+    const upperLip = new THREE.Mesh(new THREE.BoxGeometry(0.038, 0.0055, 0.008), amberTrimMat);
+    upperLip.name = 'FaceMouthUpper';
+    upperLip.position.set(0, 0.062, 0.084);
+    faceRig.add(upperLip);
+
+    const cornerGeo = new THREE.BoxGeometry(0.011, 0.005, 0.008);
+    const cornerL = new THREE.Mesh(cornerGeo, amberTrimMat);
+    cornerL.name = 'FaceCornerL';
+    cornerL.position.set(0.022, 0.06, 0.081);
+    cornerL.rotation.y = 0.25;
+    faceRig.add(cornerL);
+
+    const cornerR = new THREE.Mesh(cornerGeo, amberTrimMat);
+    cornerR.name = 'FaceCornerR';
+    cornerR.position.set(-0.022, 0.06, 0.081);
+    cornerR.rotation.y = -0.25;
+    faceRig.add(cornerR);
+
+    g.add(faceRig);
 
     enableShadows(g);
     return g;

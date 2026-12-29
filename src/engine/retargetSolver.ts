@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import type {
   BoneMapping,
   CanonicalBoneId,
+  FaceBlendshapes,
   MotionFrame,
   PoseLandmark3D,
   RigInfo,
@@ -196,6 +197,12 @@ const _qLocalTarget = new THREE.Quaternion();
 const _qOffset = new THREE.Quaternion();
 const _qDirect = new THREE.Quaternion();
 const _qIkCurWorld = new THREE.Quaternion();
+const _qChestBasis = new THREE.Quaternion();
+const _qHeadRel = new THREE.Quaternion();
+const _qHeadTarget = new THREE.Quaternion();
+const _eHead = new THREE.Euler(0, 0, 0, 'YXZ');
+const _vHeadRaw = new THREE.Vector3();
+const _vHeadFiltered = new THREE.Vector3();
 const _worldForward = new THREE.Vector3(0, 0, 1);
 const _worldBack = new THREE.Vector3(0, 0, -1);
 const _worldUp = new THREE.Vector3(0, 1, 0);
@@ -221,12 +228,25 @@ interface FootPinState {
   anchorPos: THREE.Vector3;
   prevFkPos: THREE.Vector3;
   hasPrevFk: boolean;
+  prevScrX: number;
+  prevScrY: number;
+  hasPrevScr: boolean;
 }
 
-// Full-body anatomical contact clearances (meters) for standing, kneeling, handstands, and horizontal floorwork
+interface HandPinState {
+  locked: boolean;
+  lockWeight: number;
+  anchorPos: THREE.Vector3;
+  prevScrX: number;
+  prevScrY: number;
+  hasPrevScr: boolean;
+  palmConf: number;
+}
+
+// Non-foot anatomical clearances (meters) for kneeling, handstands, and horizontal floorwork
 const FLOOR_CONTACT_JOINTS: Array<{ id: CanonicalBoneId; clearance: number }> = [
-  { id: 'leftFoot', clearance: 0.065 },
-  { id: 'rightFoot', clearance: 0.065 },
+  { id: 'leftFoot', clearance: 0.08 },
+  { id: 'rightFoot', clearance: 0.08 },
   { id: 'leftLowerLeg', clearance: 0.085 },
   { id: 'rightLowerLeg', clearance: 0.085 },
   { id: 'leftHand', clearance: 0.05 },
@@ -285,16 +305,23 @@ export class HumanoidRetargetSolver {
   private filteredRootOffset = new THREE.Vector3();
   private rawRootOffset = new THREE.Vector3();
 
-  // Floor contact, persistent foot pinning & pelvis anchor memory
+  // Floor contact, persistent foot & hand pinning, and pelvis anchor memory
   private prevPelvisY = 0;
   private pelvisPinOffsetX = 0;
   private pelvisPinOffsetZ = 0;
+  private leftSoleHeight = 0.08;
+  private rightSoleHeight = 0.08;
+  private liveFloorY = 0;
+  private headEulerFilter = new OneEuroVec3();
   private leftFootPin: FootPinState = {
     locked: false,
     lockWeight: 0,
     anchorPos: new THREE.Vector3(),
     prevFkPos: new THREE.Vector3(),
     hasPrevFk: false,
+    prevScrX: 0,
+    prevScrY: 0,
+    hasPrevScr: false,
   };
   private rightFootPin: FootPinState = {
     locked: false,
@@ -302,6 +329,27 @@ export class HumanoidRetargetSolver {
     anchorPos: new THREE.Vector3(),
     prevFkPos: new THREE.Vector3(),
     hasPrevFk: false,
+    prevScrX: 0,
+    prevScrY: 0,
+    hasPrevScr: false,
+  };
+  private leftHandPin: HandPinState = {
+    locked: false,
+    lockWeight: 0,
+    anchorPos: new THREE.Vector3(),
+    prevScrX: 0,
+    prevScrY: 0,
+    hasPrevScr: false,
+    palmConf: 0,
+  };
+  private rightHandPin: HandPinState = {
+    locked: false,
+    lockWeight: 0,
+    anchorPos: new THREE.Vector3(),
+    prevScrX: 0,
+    prevScrY: 0,
+    hasPrevScr: false,
+    palmConf: 0,
   };
 
   // Back-to-camera facing hysteresis & stillness stabilizer memory
@@ -314,13 +362,102 @@ export class HumanoidRetargetSolver {
 
   private smoothedQuats: Partial<Record<CanonicalBoneId, THREE.Quaternion>> = {};
 
+  // Universal facial morph targets (GLB/FBX ARKit/OpenXR/RPM/CC4) + Built-in StudioFaceRig parts
+  private morphMeshes: THREE.Mesh[] = [];
+  private morphBindings: Map<string, Array<{ mesh: THREE.Mesh; index: number }>> = new Map();
+  private smoothedFace: FaceBlendshapes = {};
+  private studioFace: {
+    browL?: THREE.Object3D;
+    browR?: THREE.Object3D;
+    eyeL?: THREE.Object3D;
+    eyeR?: THREE.Object3D;
+    pupilL?: THREE.Object3D;
+    pupilR?: THREE.Object3D;
+    jaw?: THREE.Object3D;
+    mouthUpper?: THREE.Object3D;
+    mouthLower?: THREE.Object3D;
+    cornerL?: THREE.Object3D;
+    cornerR?: THREE.Object3D;
+  } | null = null;
+
   constructor(root: THREE.Object3D, existingMapping?: BoneMapping) {
     this.root = root;
     this.collectBones();
+    this.collectFacialTargets();
     const auto = autoMapHumanoidBones(this.allBones);
     this.detectedStandard = auto.detectedStandard;
     this.mapping = existingMapping ? { ...auto.mapping, ...existingMapping } : auto.mapping;
     this.calibrateRestPose();
+  }
+
+  private collectFacialTargets() {
+    this.morphMeshes = [];
+    this.morphBindings.clear();
+    this.studioFace = null;
+
+    const normalizeKey = (raw: string) =>
+      raw
+        .toLowerCase()
+        .replace(/^blendshapes?\./, '')
+        .replace(/^arkit[_.-]?/, '')
+        .replace(/[^a-z0-9]/g, '');
+
+    const studioParts: NonNullable<HumanoidRetargetSolver['studioFace']> = {};
+    let foundStudioFace = false;
+
+    this.root.traverse((obj) => {
+      // Detect built-in Studio Mannequin articulated face assembly
+      if (obj.name === 'FaceBrowL') { studioParts.browL = obj; foundStudioFace = true; }
+      else if (obj.name === 'FaceBrowR') { studioParts.browR = obj; foundStudioFace = true; }
+      else if (obj.name === 'FaceEyeL') { studioParts.eyeL = obj; foundStudioFace = true; }
+      else if (obj.name === 'FaceEyeR') { studioParts.eyeR = obj; foundStudioFace = true; }
+      else if (obj.name === 'FacePupilL') { studioParts.pupilL = obj; foundStudioFace = true; }
+      else if (obj.name === 'FacePupilR') { studioParts.pupilR = obj; foundStudioFace = true; }
+      else if (obj.name === 'FaceJaw') { studioParts.jaw = obj; foundStudioFace = true; }
+      else if (obj.name === 'FaceMouthUpper') { studioParts.mouthUpper = obj; foundStudioFace = true; }
+      else if (obj.name === 'FaceMouthLower') { studioParts.mouthLower = obj; foundStudioFace = true; }
+      else if (obj.name === 'FaceCornerL') { studioParts.cornerL = obj; foundStudioFace = true; }
+      else if (obj.name === 'FaceCornerR') { studioParts.cornerR = obj; foundStudioFace = true; }
+
+      // Detect standard Three.js morph targets on uploaded GLB / FBX characters
+      const mesh = obj as THREE.Mesh;
+      if (mesh.isMesh && mesh.morphTargetDictionary && mesh.morphTargetInfluences) {
+        const dict = mesh.morphTargetDictionary;
+        const keys = Object.keys(dict);
+        if (keys.length > 0) {
+          this.morphMeshes.push(mesh);
+          for (const rawKey of keys) {
+            const norm = normalizeKey(rawKey);
+            const idx = dict[rawKey];
+            const list = this.morphBindings.get(norm) || [];
+            list.push({ mesh, index: idx });
+            this.morphBindings.set(norm, list);
+          }
+        }
+      }
+    });
+
+    if (foundStudioFace) {
+      this.studioFace = studioParts;
+    }
+  }
+
+  public getMorphTargetMeshes(): THREE.Mesh[] {
+    return this.morphMeshes;
+  }
+
+  public getFootPinStatus(): {
+    leftLocked: boolean;
+    rightLocked: boolean;
+    leftAnchor: THREE.Vector3;
+    rightAnchor: THREE.Vector3;
+  } {
+    return {
+      leftLocked: this.leftFootPin.locked && this.leftFootPin.lockWeight > 0.35,
+      rightLocked: this.rightFootPin.locked && this.rightFootPin.lockWeight > 0.35,
+      leftAnchor: this.leftFootPin.anchorPos,
+      rightAnchor: this.rightFootPin.anchorPos,
+    };
   }
 
   private collectBones() {
@@ -482,6 +619,12 @@ export class HumanoidRetargetSolver {
       this.prevPelvisY = hipsCal.restLocalPos.y;
     }
 
+    // Calibrate exact rig ankle-to-floor sole clearance from rest pose (0.08m for Studio Mannequin, exact for custom GLB/FBX)
+    const lFootCal = this.calibrated.leftFoot;
+    const rFootCal = this.calibrated.rightFoot;
+    this.leftSoleHeight = lFootCal ? THREE.MathUtils.clamp(lFootCal.restWorldPos.y, 0.025, 0.22) : 0.08;
+    this.rightSoleHeight = rFootCal ? THREE.MathUtils.clamp(rFootCal.restWorldPos.y, 0.025, 0.22) : 0.08;
+
     this.resetFilters();
   }
 
@@ -491,28 +634,66 @@ export class HumanoidRetargetSolver {
       cal.bone.quaternion.copy(cal.restLocalQuat);
       cal.bone.position.copy(cal.restLocalPos);
     }
+    this.resetFaceToNeutral();
     this.root.updateMatrixWorld(true);
     this.resetFilters();
+  }
+
+  public resetFaceToNeutral() {
+    this.smoothedFace = {};
+    for (const mesh of this.morphMeshes) {
+      if (!mesh.morphTargetInfluences) continue;
+      for (let i = 0; i < mesh.morphTargetInfluences.length; i++) {
+        mesh.morphTargetInfluences[i] = 0;
+      }
+    }
+    if (this.studioFace) {
+      const f = this.studioFace;
+      if (f.browL) { f.browL.position.set(0.026, 0.144, 0.091); f.browL.rotation.set(0, 0.24, 0); }
+      if (f.browR) { f.browR.position.set(-0.026, 0.144, 0.091); f.browR.rotation.set(0, -0.24, 0); }
+      if (f.eyeL) f.eyeL.scale.set(1, 1, 1);
+      if (f.eyeR) f.eyeR.scale.set(1, 1, 1);
+      if (f.pupilL) f.pupilL.position.set(0, 0, 0.0042);
+      if (f.pupilR) f.pupilR.position.set(0, 0, 0.0042);
+      if (f.jaw) f.jaw.rotation.set(0, 0, 0);
+      if (f.mouthUpper) { f.mouthUpper.position.set(0, 0.062, 0.084); f.mouthUpper.scale.set(1, 1, 1); }
+      if (f.mouthLower) { f.mouthLower.position.set(0, -0.004, 0.048); f.mouthLower.scale.set(1, 1, 1); }
+      if (f.cornerL) { f.cornerL.position.set(0.022, 0.06, 0.081); f.cornerL.rotation.set(0, 0.25, 0); }
+      if (f.cornerR) { f.cornerR.position.set(-0.022, 0.06, 0.081); f.cornerR.rotation.set(0, -0.25, 0); }
+    }
   }
 
   public resetFilters() {
     for (const f of this.landmarkFilters) f.reset();
     this.rootOffsetFilter.reset();
+    this.headEulerFilter.reset();
     this.filteredRootOffset.set(0, 0, 0);
     this.pelvisPinOffsetX = 0;
     this.pelvisPinOffsetZ = 0;
+    this.liveFloorY = 0;
     this.leftFootPin.locked = false;
     this.leftFootPin.lockWeight = 0;
     this.leftFootPin.hasPrevFk = false;
+    this.leftFootPin.hasPrevScr = false;
     this.rightFootPin.locked = false;
     this.rightFootPin.lockWeight = 0;
     this.rightFootPin.hasPrevFk = false;
+    this.rightFootPin.hasPrevScr = false;
+    this.leftHandPin.locked = false;
+    this.leftHandPin.lockWeight = 0;
+    this.leftHandPin.hasPrevScr = false;
+    this.leftHandPin.palmConf = 0;
+    this.rightHandPin.locked = false;
+    this.rightHandPin.lockWeight = 0;
+    this.rightHandPin.hasPrevScr = false;
+    this.rightHandPin.palmConf = 0;
     this.hasStableFacing = false;
     this.stableFacingSign = 1;
     this.facingFlipHoldSec = 0;
     this.prevFacingVec.set(0, 0, 1);
     this.hasPrevMidShoulder = false;
     this.smoothedQuats = {};
+    this.smoothedFace = {};
   }
 
   public getRigInfo(id: string, name: string, format: 'procedural' | 'glb' | 'fbx'): RigInfo {
@@ -534,22 +715,195 @@ export class HumanoidRetargetSolver {
       detectedStandard: this.detectedStandard,
       detectedRestPose: this.detectedRestPose,
       boneNames: this.allBones.map((b) => b.name),
+      morphTargetCount: this.morphBindings.size,
+      hasFacialMorphs: this.morphBindings.size > 0 || this.studioFace !== null,
     };
   }
 
   /**
+   * Drives facial expressions across BOTH:
+   *  - Any custom GLB/FBX character with ARKit / OpenXR / ReadyPlayerMe / CC4 morph targets
+   *  - The built-in Studio Mannequin's articulated StudioFaceRig (brows, optical eyes, gaze, jaw/mouth)
+   */
+  public applyFaceBlendshapes(
+    blendshapes: FaceBlendshapes | undefined,
+    dt: number,
+    settings: SolverSettings
+  ) {
+    const gain = settings.faceExpressionGain ?? 1.0;
+    const rate = dt > 0 ? 1 - Math.exp(-24 * dt) : 1;
+
+    if (!blendshapes) {
+      // Smoothly decay expressions back toward neutral if frame has no face data
+      const keys = Object.keys(this.smoothedFace);
+      if (keys.length === 0) return;
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        const next = this.smoothedFace[k] * (1 - rate * 0.5);
+        this.smoothedFace[k] = next < 0.004 ? 0 : next;
+      }
+    } else {
+      for (const k of Object.keys(blendshapes)) {
+        const target = THREE.MathUtils.clamp((blendshapes[k] ?? 0) * gain, 0, 1);
+        const prev = this.smoothedFace[k] ?? target;
+        // Keep blinks extra snappy
+        const alpha = k.startsWith('eyeBlink') ? Math.min(1, rate * 1.4) : rate;
+        this.smoothedFace[k] = prev + (target - prev) * alpha;
+      }
+    }
+
+    const s = this.smoothedFace;
+    const val = (k: string) => s[k] ?? 0;
+    const mirror = settings.mirror;
+
+    // 1. Custom GLB / FBX morph targets
+    if (this.morphBindings.size > 0) {
+      for (const k of Object.keys(s)) {
+        const weight = s[k];
+        // Swap Left/Right channel names when actor mirror is enabled
+        const effectiveKey = mirror
+          ? k.endsWith('Left')
+            ? `${k.slice(0, -4)}Right`
+            : k.endsWith('Right')
+              ? `${k.slice(0, -5)}Left`
+              : k
+          : k;
+        const norm = effectiveKey.toLowerCase().replace(/[^a-z0-9]/g, '');
+        const bindings = this.morphBindings.get(norm);
+        if (bindings) {
+          for (let i = 0; i < bindings.length; i++) {
+            const b = bindings[i];
+            if (b.mesh.morphTargetInfluences) {
+              b.mesh.morphTargetInfluences[b.index] = weight;
+            }
+          }
+        }
+      }
+    }
+
+    // 2. Built-in Studio Mannequin articulated face assembly
+    if (this.studioFace) {
+      const f = this.studioFace;
+      const blinkL = val(mirror ? 'eyeBlinkRight' : 'eyeBlinkLeft');
+      const blinkR = val(mirror ? 'eyeBlinkLeft' : 'eyeBlinkRight');
+      const wideL = val(mirror ? 'eyeWideRight' : 'eyeWideLeft');
+      const wideR = val(mirror ? 'eyeWideLeft' : 'eyeWideRight');
+      const squintL = val(mirror ? 'eyeSquintRight' : 'eyeSquintLeft');
+      const squintR = val(mirror ? 'eyeSquintLeft' : 'eyeSquintRight');
+
+      const browInner = val('browInnerUp');
+      const browUpL = val(mirror ? 'browOuterUpRight' : 'browOuterUpLeft');
+      const browUpR = val(mirror ? 'browOuterUpLeft' : 'browOuterUpRight');
+      const browDownL = val(mirror ? 'browDownRight' : 'browDownLeft');
+      const browDownR = val(mirror ? 'browDownLeft' : 'browDownRight');
+
+      const jawOpen = val('jawOpen');
+      const smileL = val(mirror ? 'mouthSmileRight' : 'mouthSmileLeft');
+      const smileR = val(mirror ? 'mouthSmileLeft' : 'mouthSmileRight');
+      const frownL = val(mirror ? 'mouthFrownRight' : 'mouthFrownLeft');
+      const frownR = val(mirror ? 'mouthFrownLeft' : 'mouthFrownRight');
+      const pucker = val('mouthPucker');
+      const funnel = val('mouthFunnel');
+
+      const lookInL = val(mirror ? 'eyeLookInRight' : 'eyeLookInLeft');
+      const lookOutL = val(mirror ? 'eyeLookOutRight' : 'eyeLookOutLeft');
+      const lookUpL = val(mirror ? 'eyeLookUpRight' : 'eyeLookUpLeft');
+      const lookDownL = val(mirror ? 'eyeLookDownRight' : 'eyeLookDownLeft');
+
+      const lookInR = val(mirror ? 'eyeLookInLeft' : 'eyeLookInRight');
+      const lookOutR = val(mirror ? 'eyeLookOutLeft' : 'eyeLookOutRight');
+      const lookUpR = val(mirror ? 'eyeLookUpLeft' : 'eyeLookUpRight');
+      const lookDownR = val(mirror ? 'eyeLookDownLeft' : 'eyeLookDownRight');
+
+      // Eye blink / squint / wide aperture scaling
+      if (f.eyeL) {
+        const syL = THREE.MathUtils.clamp(1.0 - blinkL * 0.9 - squintL * 0.35 + wideL * 0.38, 0.08, 1.42);
+        f.eyeL.scale.set(1.0 + squintL * 0.08, syL, 1);
+      }
+      if (f.eyeR) {
+        const syR = THREE.MathUtils.clamp(1.0 - blinkR * 0.9 - squintR * 0.35 + wideR * 0.38, 0.08, 1.42);
+        f.eyeR.scale.set(1.0 + squintR * 0.08, syR, 1);
+      }
+
+      // Pupil gaze tracking
+      if (f.pupilL) {
+        const gx = (lookOutL - lookInL) * 0.0045;
+        const gy = (lookUpL - lookDownL) * 0.003;
+        f.pupilL.position.set(gx, gy, 0.0042);
+      }
+      if (f.pupilR) {
+        const gx = (lookInR - lookOutR) * 0.0045;
+        const gy = (lookUpR - lookDownR) * 0.003;
+        f.pupilR.position.set(gx, gy, 0.0042);
+      }
+
+      // Articulated brow bars (lift, furrow, tilt)
+      if (f.browL) {
+        const dyL = (browInner * 0.55 + browUpL * 0.65 - browDownL * 0.75) * 0.014;
+        const rzL = (browUpL - browInner * 0.6) * 0.25 + browDownL * 0.28;
+        f.browL.position.set(0.026 - browDownL * 0.0025, 0.144 + dyL, 0.091);
+        f.browL.rotation.set(0, 0.24, rzL);
+      }
+      if (f.browR) {
+        const dyR = (browInner * 0.55 + browUpR * 0.65 - browDownR * 0.75) * 0.014;
+        const rzR = -(browUpR - browInner * 0.6) * 0.25 - browDownR * 0.28;
+        f.browR.position.set(-0.026 + browDownR * 0.0025, 0.144 + dyR, 0.091);
+        f.browR.rotation.set(0, -0.24, rzR);
+      }
+
+      // Articulated jaw hinge + lip width/pucker
+      if (f.jaw) {
+        f.jaw.rotation.x = THREE.MathUtils.clamp((jawOpen * 0.44 + funnel * 0.14), 0, 0.52);
+      }
+      const mouthWidthScale = THREE.MathUtils.clamp(
+        1.0 + (smileL + smileR) * 0.14 - pucker * 0.42 - funnel * 0.22,
+        0.52,
+        1.28
+      );
+      if (f.mouthUpper) {
+        f.mouthUpper.position.set(0, 0.062 + funnel * 0.003, 0.084 + pucker * 0.005);
+        f.mouthUpper.scale.set(mouthWidthScale, 1 + funnel * 0.25, 1);
+      }
+      if (f.mouthLower) {
+        f.mouthLower.position.set(0, -0.004 - jawOpen * 0.004, 0.048 + pucker * 0.005);
+        f.mouthLower.scale.set(mouthWidthScale, 1 + funnel * 0.25, 1);
+      }
+
+      // Smile / frown mouth corners
+      if (f.cornerL) {
+        const liftL = (smileL - frownL) * 0.009;
+        const pullL = smileL * 0.005 - pucker * 0.007;
+        f.cornerL.position.set(0.022 + pullL, 0.06 + liftL - jawOpen * 0.004, 0.081 + pucker * 0.003);
+        f.cornerL.rotation.set(0, 0.25, (smileL - frownL) * 0.55);
+      }
+      if (f.cornerR) {
+        const liftR = (smileR - frownR) * 0.009;
+        const pullR = smileR * 0.005 - pucker * 0.007;
+        f.cornerR.position.set(-0.022 - pullR, 0.06 + liftR - jawOpen * 0.004, 0.081 + pucker * 0.003);
+        f.cornerR.rotation.set(0, -0.25, -(smileR - frownR) * 0.55);
+      }
+    }
+  }
+
+  /**
    * High-accuracy pose solver supporting:
-   *  1) Direct 6-DoF Meta ActionMesh v2 / SMPL-X per-joint quaternions & root position (if provided)
+   *  1) Direct 6-DoF Meta ActionMesh v2 / SMPL-X / Google GNM per-joint quaternions & root position
    *  2) Anatomically Clamped Swing-Twist Limb Solving (eliminates elbow/forearm 180° inversion & crossover)
    *  3) Full 3D Orientation Support (upright, crouching, rolling, handstands, horizontal floorwork)
-   *  4) Screen-to-World Global Root Trajectory Fusion + Whole-Body Floor Contact Grounding
+   *  4) Screen-to-World Global Root Trajectory Fusion + 2-Bone IK Foot Pinning + Facial Blendshape Solving
    */
   public applyPoseFrame(
-    frame: Pick<MotionFrame, 'worldLandmarks' | 'landmarks' | 'jointQuaternions' | 'rootPosition'>,
+    frame: Pick<
+      MotionFrame,
+      'worldLandmarks' | 'landmarks' | 'jointQuaternions' | 'rootPosition' | 'faceBlendshapes' | 'headRotation'
+    >,
     dt: number,
     settings: SolverSettings,
-    referenceScreenHip?: { x: number; y: number; torsoHeight: number; aspect?: number }
+    referenceScreenHip?: { x: number; y: number; torsoHeight: number; aspect?: number; floorY?: number }
   ) {
+    // Drive facial morph targets / StudioFaceRig whenever face blendshapes exist (or decay cleanly to neutral)
+    this.applyFaceBlendshapes(frame.faceBlendshapes, dt, settings);
+
     // Fast-path: Native 6-DoF per-joint quaternions from Meta ActionMesh v2 / SMPL-X CUDA bridge
     if (frame.jointQuaternions && Object.keys(frame.jointQuaternions).length >= 6) {
       this.applyDirect6DoF(frame.jointQuaternions, frame.rootPosition, dt, settings);
@@ -611,15 +965,25 @@ export class HumanoidRetargetSolver {
       }
     }
 
-    const minCutoff = THREE.MathUtils.lerp(4.6, 0.55, settings.smoothing);
-    const beta = THREE.MathUtils.lerp(1.8, 0.12, settings.smoothing);
+    // Calibrated anti-jitter One-Euro filter (steady when still, crisp during fast gestures)
+    const minCutoff = THREE.MathUtils.lerp(2.6, 0.36, settings.smoothing);
+    const beta = THREE.MathUtils.lerp(0.9, 0.06, settings.smoothing);
+    const fingerMinCutoff = minCutoff * 0.65;
+    const fingerBeta = beta * 0.55;
 
     for (let i = 0; i < 33; i++) {
       const srcIdx = flipCompensate ? LR_SWAP_INDEX[i] : i;
       const lm = worldLandmarks[srcIdx];
       this.rawPoints[i].set(lm.x * mirrorSign, -lm.y, -lm.z);
+      const isFingerOrFootTip = (i >= 17 && i <= 22) || (i >= 29 && i <= 32);
       if (dt > 0 && settings.smoothing > 0.01) {
-        this.landmarkFilters[i].filter(this.rawPoints[i], this.filteredPoints[i], dt, minCutoff, beta);
+        this.landmarkFilters[i].filter(
+          this.rawPoints[i],
+          this.filteredPoints[i],
+          dt,
+          isFingerOrFootTip ? fingerMinCutoff : minCutoff,
+          isFingerOrFootTip ? fingerBeta : beta
+        );
       } else {
         this.filteredPoints[i].copy(this.rawPoints[i]);
       }
@@ -649,6 +1013,8 @@ export class HumanoidRetargetSolver {
     const iRFoot = settings.mirror ? 31 : 32;
     const iLEar = settings.mirror ? 8 : 7;
     const iREar = settings.mirror ? 7 : 8;
+    const iLEye = settings.mirror ? 5 : 2;
+    const iREye = settings.mirror ? 2 : 5;
 
     const midHip = _vA.copy(p[iLHip]).add(p[iRHip]).multiplyScalar(0.5);
     const midShoulder = _vB.copy(p[iLShoulder]).add(p[iRShoulder]).multiplyScalar(0.5);
@@ -788,60 +1154,192 @@ export class HumanoidRetargetSolver {
       this.solveClavicle('rightShoulder', p[iRShoulder], p[iRElbow], -1, dt, settings.smoothing);
     }
 
-    // 5. Solve Neck & Head orientation (with back-to-camera occluded-face guard so head never snaps backward!)
+    // 5. Expressive 3-Axis Neck & Head Solver (Nod / Turn / Tilt — works on BOTH Google GNM & Meta ActionMesh v2!)
     const headCal = this.calibrated.head;
     const neckCal = this.calibrated.neck;
     const noseVis = worldLandmarks[0]?.visibility ?? 0.8;
     const midEar = _vC.copy(p[iLEar]).add(p[iREar]).multiplyScalar(0.5);
     const noseFwdDot = _vD.copy(p[0]).sub(midEar).dot(_vChestZ);
-    const headOccludedBack = isBackToCamera && (noseVis < 0.58 || noseFwdDot < 0.005);
+    const headOccludedBack = isBackToCamera && (noseVis < 0.52 || noseFwdDot < 0.002);
+
+    _mBasis.makeBasis(_vChestX, _vChestY, _vChestZ);
+    _qChestBasis.setFromRotationMatrix(_mBasis);
+
+    const screenAspect = referenceScreenHip?.aspect ?? 16 / 9;
+    const scrLms = frame.landmarks && frame.landmarks.length >= 33 ? frame.landmarks : null;
+    const getScr = (idx: number) => scrLms![flipCompensate ? LR_SWAP_INDEX[idx] : idx];
+
+    // Estimate 2D screen torso scale once for head, hand, and foot 2D contact calculations
+    let curScrTorsoH = referenceScreenHip?.torsoHeight ?? 0.28;
+    if (scrLms) {
+      const sLSh = getScr(iLShoulder);
+      const sRSh = getScr(iRShoulder);
+      const sLHip = getScr(iLHip);
+      const sRHip = getScr(iRHip);
+      const measuredT = Math.hypot(
+        ((sLSh.x + sRSh.x) * 0.5 - (sLHip.x + sRHip.x) * 0.5) * screenAspect,
+        (sLSh.y + sRSh.y) * 0.5 - (sLHip.y + sRHip.y) * 0.5
+      );
+      if (measuredT > 0.05) curScrTorsoH = measuredT;
+    }
 
     if (headOccludedBack) {
-      // Face is hidden away from camera — align head/neck smoothly with chest heading instead of noisy nose depth
-      _mBasis.makeBasis(_vChestX, _vChestY, _vChestZ);
-      _qDelta.setFromRotationMatrix(_mBasis);
+      // Face is turned away from camera — align head/neck smoothly with chest heading
       if (neckCal) {
-        this.applyWorldDeltaToBone('neck', neckCal, _qDelta, 0.4, dt, torsoSmoothing);
+        this.applyWorldDeltaToBone('neck', neckCal, _qChestBasis, 0.4, dt, torsoSmoothing);
         neckCal.bone.updateMatrixWorld(true);
       }
       if (headCal) {
-        this.applyWorldDeltaToBone('head', headCal, _qDelta, 0.85, dt, torsoSmoothing);
+        this.applyWorldDeltaToBone('head', headCal, _qChestBasis, 0.85, dt, torsoSmoothing);
         headCal.bone.updateMatrixWorld(true);
       }
     } else {
-      _vAxisX.copy(p[iLEar]).sub(p[iREar]);
-      if (_vAxisX.lengthSq() > 1e-6) {
-        _vAxisX.normalize();
-        _vAxisZ.copy(p[0]).sub(midEar);
-        if (_vAxisZ.lengthSq() > 1e-6) {
-          _vAxisZ.normalize();
-          _vAxisY.crossVectors(_vAxisZ, _vAxisX);
-          if (_vAxisY.lengthSq() > 1e-5) {
-            _vAxisY.normalize();
-            _vAxisZ.crossVectors(_vAxisX, _vAxisY).normalize();
-            _mBasis.makeBasis(_vAxisX, _vAxisY, _vAxisZ);
-            _qDelta.setFromRotationMatrix(_mBasis);
+      let targetPitch = 0;
+      let targetYaw = 0;
+      let targetRoll = 0;
+      let isWorldSpaceHead = false;
 
-            if (neckCal) {
-              this.applyWorldDeltaToBone('neck', neckCal, _qDelta, 0.44, dt, torsoSmoothing);
-              neckCal.bone.updateMatrixWorld(true);
-            }
-            if (headCal) {
-              this.applyWorldDeltaToBone('head', headCal, _qDelta, 0.95, dt, torsoSmoothing);
-              headCal.bone.updateMatrixWorld(true);
-            }
+      if (frame.headRotation) {
+        // Priority A: Exact 478-landmark 3D face mesh head pose (Google GNM + Face)
+        targetPitch = THREE.MathUtils.clamp(frame.headRotation[0], -0.88, 0.92);
+        targetYaw = THREE.MathUtils.clamp(frame.headRotation[1] * mirrorSign, -1.25, 1.25);
+        targetRoll = THREE.MathUtils.clamp(frame.headRotation[2] * mirrorSign, -0.72, 0.72);
+        isWorldSpaceHead = true;
+      } else if (scrLms) {
+        // Priority B: Universal 2D+3D Projective Head Pose (works on Meta ActionMesh v2, Browser GPU & distant full-body shots!)
+        const sNose = getScr(0);
+        const sLEar = getScr(iLEar);
+        const sREar = getScr(iREar);
+        const sLEye = getScr(iLEye);
+        const sREye = getScr(iREye);
+        const sLSh = getScr(iLShoulder);
+        const sRSh = getScr(iRShoulder);
+        const sLHip = getScr(iLHip);
+        const sRHip = getScr(iRHip);
+
+        const midEarX = (sLEar.x + sREar.x) * 0.5;
+        const midEarY = (sLEar.y + sREar.y) * 0.5;
+        const earDx = (sLEar.x - sREar.x) * screenAspect;
+        const earDy = sLEar.y - sREar.y;
+        const earSpan = Math.hypot(earDx, earDy);
+
+        const eyeDx = (sLEye.x - sREye.x) * screenAspect;
+        const eyeDy = sLEye.y - sREye.y;
+        const eyeSpan = Math.hypot(eyeDx, eyeDy);
+
+        const shDx = (sLSh.x - sRSh.x) * screenAspect;
+        const shDy = sLSh.y - sRSh.y;
+        const shSpan = Math.hypot(shDx, shDy);
+
+        // Robust head width scale that never collapses during side-profile turns
+        const headScale = Math.max(earSpan, eyeSpan * 1.95, shSpan * 0.42, curScrTorsoH * 0.34, 0.035);
+
+        // Oriented 2D head-left axis (earR -> earL, falling back to eyeR -> eyeL or shR -> shL)
+        let axX = earSpan > headScale * 0.35 ? earDx : eyeSpan > 0.015 ? eyeDx : shDx;
+        let axY = earSpan > headScale * 0.35 ? earDy : eyeSpan > 0.015 ? eyeDy : shDy;
+        const axLen = Math.hypot(axX, axY);
+
+        if (axLen > 1e-4) {
+          axX /= axLen;
+          axY /= axLen;
+
+          // Build 2D face-down axis aligned with torso-down direction
+          let dnX = -axY;
+          let dnY = axX;
+          const torsoDownX = ((sLHip.x + sRHip.x) * 0.5 - (sLSh.x + sRSh.x) * 0.5) * screenAspect;
+          const torsoDownY = (sLHip.y + sRHip.y) * 0.5 - (sLSh.y + sRSh.y) * 0.5;
+          if (dnX * torsoDownX + dnY * torsoDownY < 0) {
+            dnX = -dnX;
+            dnY = -dnY;
+          }
+
+          // Project Nose relative to MidEar onto head-left (Yaw) and head-down (Pitch)
+          const noseRelX = (sNose.x - midEarX) * screenAspect;
+          const noseRelY = sNose.y - midEarY;
+          const yawProj = (noseRelX * axX + noseRelY * axY) / headScale;
+          const pitchProj = (noseRelX * dnX + noseRelY * dnY) / headScale;
+
+          // Also include 3D ear-axis yaw delta relative to chest for smooth 3D reinforcement
+          _vAxisX.copy(p[iLEar]).sub(p[iREar]);
+          let yaw3d = 0;
+          if (_vAxisX.lengthSq() > 1e-5) {
+            _vAxisX.normalize();
+            const cDot = THREE.MathUtils.clamp(_vAxisX.dot(_vChestX), -1, 1);
+            const sDot = THREE.MathUtils.clamp(-_vAxisX.dot(_vChestZ), -1, 1);
+            yaw3d = Math.atan2(sDot, cDot);
+          }
+
+          // Neutral standing gaze puts nose ~0.07 headWidths below ear-midpoint line
+          const rawYaw2d = THREE.MathUtils.clamp(yawProj * 1.95, -1.25, 1.25);
+          targetYaw = THREE.MathUtils.clamp(rawYaw2d * 0.78 + yaw3d * 0.22, -1.25, 1.25);
+          targetPitch = THREE.MathUtils.clamp((pitchProj - 0.07) * 2.15, -0.82, 0.88);
+
+          // Relative Head Roll = eye-line angle minus shoulder-line angle
+          if (eyeSpan > 0.015 && shSpan > 0.03) {
+            const eyeAng = Math.atan2(eyeDy, eyeDx);
+            const shAng = Math.atan2(shDy, shDx);
+            let relRoll = eyeAng - shAng;
+            while (relRoll > Math.PI) relRoll -= Math.PI * 2;
+            while (relRoll < -Math.PI) relRoll += Math.PI * 2;
+            // Convert 2D screen CW angle (+Y down) into right-handed +Z roll
+            targetRoll = THREE.MathUtils.clamp(-relRoll * mirrorSign, -0.65, 0.65);
           }
         }
+      } else {
+        // Fallback: 3D ear/nose basis when no 2D landmarks exist
+        _vAxisX.copy(p[iLEar]).sub(p[iREar]);
+        _vAxisZ.copy(p[0]).sub(midEar);
+        if (_vAxisX.lengthSq() > 1e-6 && _vAxisZ.lengthSq() > 1e-6) {
+          _vAxisX.normalize();
+          _vAxisZ.normalize();
+          targetYaw = THREE.MathUtils.clamp(Math.atan2(_vAxisZ.dot(_vChestX), Math.max(0.05, _vAxisZ.dot(_vChestZ))), -1.2, 1.2);
+          targetPitch = THREE.MathUtils.clamp(Math.asin(THREE.MathUtils.clamp(-_vAxisZ.dot(_vChestY), -0.85, 0.85)), -0.8, 0.85);
+        }
+      }
+
+      // Smooth head Euler angles with dedicated adaptive One-Euro filter (crisp nods/turns, zero micro-shake)
+      _vHeadRaw.set(targetPitch, targetYaw, targetRoll);
+      if (dt > 0 && settings.smoothing > 0.01) {
+        const hCutoff = THREE.MathUtils.lerp(3.8, 0.85, settings.smoothing);
+        const hBeta = THREE.MathUtils.lerp(1.4, 0.2, settings.smoothing);
+        this.headEulerFilter.filter(_vHeadRaw, _vHeadFiltered, dt, hCutoff, hBeta);
+      } else {
+        _vHeadFiltered.copy(_vHeadRaw);
+      }
+
+      _eHead.set(_vHeadFiltered.x, _vHeadFiltered.y, _vHeadFiltered.z, 'YXZ');
+      _qHeadRel.setFromEuler(_eHead);
+
+      if (isWorldSpaceHead) {
+        // World-space head target from 478-point face tracker, gently anchored toward chest heading if extreme
+        _qHeadTarget.copy(_qHeadRel);
+      } else {
+        // Chest-relative head nod/turn/tilt composed on top of current torso world orientation
+        _qHeadTarget.copy(_qChestBasis).multiply(_qHeadRel);
+      }
+
+      const headSmooth = Math.max(0.18, settings.smoothing * 0.72);
+      if (neckCal) {
+        // Neck smoothly carries 40% of the head's turn/nod/tilt relative to chest
+        _qDelta.copy(_qChestBasis).slerp(_qHeadTarget, 0.42);
+        this.applyWorldDeltaToBone('neck', neckCal, _qDelta, 1.0, dt, headSmooth);
+        neckCal.bone.updateMatrixWorld(true);
+      }
+      if (headCal) {
+        // Head completes the full 100% target nod/turn/tilt cleanly
+        this.applyWorldDeltaToBone('head', headCal, _qHeadTarget, 1.0, dt, headSmooth);
+        headCal.bone.updateMatrixWorld(true);
       }
     }
 
-    // 6. Anatomically Clamped Swing-Twist Limbs (zero 180° elbow/forearm inversions!)
+    // 6. Anatomically Clamped Swing-Twist Limbs + 2D-Velocity Stationary Hand Stabilization
     const armOffsetRad = THREE.MathUtils.degToRad(settings.armOffsetDeg);
 
     this.solveArmChain(
       'leftUpperArm',
       'leftLowerArm',
       'leftHand',
+      this.leftHandPin,
       p[iLShoulder],
       p[iLElbow],
       p[iLWrist],
@@ -849,6 +1347,9 @@ export class HumanoidRetargetSolver {
       p[iLPinky],
       worldLandmarks[flipCompensate ? LR_SWAP_INDEX[iLIndex] : iLIndex]?.visibility ?? 0.5,
       worldLandmarks[flipCompensate ? LR_SWAP_INDEX[iLPinky] : iLPinky]?.visibility ?? 0.5,
+      scrLms ? getScr(iLWrist) : null,
+      curScrTorsoH,
+      screenAspect,
       armOffsetRad,
       settings,
       dt
@@ -858,6 +1359,7 @@ export class HumanoidRetargetSolver {
       'rightUpperArm',
       'rightLowerArm',
       'rightHand',
+      this.rightHandPin,
       p[iRShoulder],
       p[iRElbow],
       p[iRWrist],
@@ -865,6 +1367,9 @@ export class HumanoidRetargetSolver {
       p[iRPinky],
       worldLandmarks[flipCompensate ? LR_SWAP_INDEX[iRIndex] : iRIndex]?.visibility ?? 0.5,
       worldLandmarks[flipCompensate ? LR_SWAP_INDEX[iRPinky] : iRPinky]?.visibility ?? 0.5,
+      scrLms ? getScr(iRWrist) : null,
+      curScrTorsoH,
+      screenAspect,
       -armOffsetRad,
       settings,
       dt
@@ -896,54 +1401,128 @@ export class HumanoidRetargetSolver {
       dt
     );
 
-    // 7. Whole-Body Floor Contact Grounding + Persistent Stance-Foot Pinning & Analytic 2-Bone Leg IK
+    // 7. Zero-Float Floor Contact Grounding + 2D-Verified Dual-Foot Pinning & Reach-Guaranteed 2-Bone Leg IK
     if (hipsCal) {
       const invScale = this.rootScale > 0 ? 1 / this.rootScale : 1;
       if (settings.footLock) {
         this.root.updateMatrixWorld(true);
 
-        // Scan lowest surface contact point across feet, knees, hands, elbows, hips, chest, and head
-        let minBodySurfaceY = Infinity;
-        for (const entry of FLOOR_CONTACT_JOINTS) {
-          const cal = this.calibrated[entry.id];
-          if (!cal) continue;
-          cal.bone.getWorldPosition(_vA);
-          const surfaceY = _vA.y - entry.clearance;
-          if (surfaceY < minBodySurfaceY) {
-            minBodySurfaceY = surfaceY;
+        const lFoot = this.calibrated.leftFoot;
+        const rFoot = this.calibrated.rightFoot;
+        const lFootClearance = this.leftSoleHeight;
+        const rFootClearance = this.rightSoleHeight;
+
+        // Gather pixel-accurate 2D screen foot positions (+Y is down in image coordinates)
+        let has2dFeet = false;
+        let lScrFootY = 0;
+        let rScrFootY = 0;
+        let lScrFootX = 0;
+        let rScrFootX = 0;
+        let refFloorY = referenceScreenHip?.floorY ?? 0;
+
+        if (scrLms) {
+          const sLA = getScr(iLAnkle);
+          const sLH = getScr(iLHeel);
+          const sLT = getScr(iLFoot);
+          const sRA = getScr(iRAnkle);
+          const sRH = getScr(iRHeel);
+          const sRT = getScr(iRFoot);
+          const lVis = Math.max(sLA.visibility ?? 0, sLH.visibility ?? 0, sLT.visibility ?? 0);
+          const rVis = Math.max(sRA.visibility ?? 0, sRH.visibility ?? 0, sRT.visibility ?? 0);
+          if (lVis > 0.25 && rVis > 0.25) {
+            has2dFeet = true;
+            lScrFootY = Math.max(sLA.y, sLH.y, sLT.y);
+            rScrFootY = Math.max(sRA.y, sRH.y, sRT.y);
+            lScrFootX = sLA.x;
+            rScrFootX = sRA.x;
+            const lowestNow = Math.max(lScrFootY, rScrFootY);
+            if (refFloorY <= 0.01) {
+              this.liveFloorY = Math.max(this.liveFloorY, lowestNow);
+              refFloorY = this.liveFloorY;
+            }
           }
         }
 
-        // Only apply airborne jump-lift when dancer is upright (not lying on the floor)
-        const jumpLift =
-          settings.globalRootTracking && torsoUprightness > 0.55
-            ? Math.max(0, this.filteredRootOffset.y - 0.12)
-            : 0;
+        // Only apply airborne jumpLift when BOTH feet genuinely rise well above the 2D standing floor line!
+        let jumpLift = 0;
+        if (torsoUprightness > 0.58 && has2dFeet && refFloorY > 0.05) {
+          const lowestFootY = Math.max(lScrFootY, rScrFootY);
+          const airborneScr = (refFloorY - lowestFootY) / Math.max(0.08, curScrTorsoH);
+          if (airborneScr > 0.26) {
+            jumpLift = THREE.MathUtils.clamp((airborneScr - 0.26) * 0.48, 0, 0.75);
+          }
+        }
+
+        // Scan lowest surface contact point using EXACT calibrated sole heights for feet
+        let minBodySurfaceY = Infinity;
+        if (torsoUprightness > 0.55 && lFoot && rFoot) {
+          lFoot.bone.getWorldPosition(_vA);
+          rFoot.bone.getWorldPosition(_vB);
+          minBodySurfaceY = Math.min(_vA.y - lFootClearance, _vB.y - rFootClearance);
+        } else {
+          for (const entry of FLOOR_CONTACT_JOINTS) {
+            const cal = this.calibrated[entry.id];
+            if (!cal) continue;
+            cal.bone.getWorldPosition(_vA);
+            const clearance =
+              entry.id === 'leftFoot'
+                ? lFootClearance
+                : entry.id === 'rightFoot'
+                  ? rFootClearance
+                  : entry.clearance;
+            const surfaceY = _vA.y - clearance;
+            if (surfaceY < minBodySurfaceY) {
+              minBodySurfaceY = surfaceY;
+            }
+          }
+        }
 
         const floorDeltaY = Number.isFinite(minBodySurfaceY)
           ? -minBodySurfaceY + jumpLift * settings.rootMotionScale
           : 0;
 
-        // Ground pelvis Y smoothly first so feet sit flush on floor plane
+        // Ground pelvis Y decisively so the lowest planted foot sits 100% flush on y = 0
         const targetLocalY = hipsCal.bone.position.y + floorDeltaY * invScale;
-        const dampAlpha = dt > 0 ? 1 - Math.exp(-24 * dt) : 1;
+        const dampAlpha = dt > 0 ? 1 - Math.exp(-32 * dt) : 1;
         this.prevPelvisY = THREE.MathUtils.lerp(this.prevPelvisY, targetLocalY, dampAlpha);
         hipsCal.bone.position.y = this.prevPelvisY;
         hipsCal.bone.updateMatrixWorld(true);
 
-        // Update persistent stance-foot lock pins when upright/crouching
-        const canPinFeet = torsoUprightness > 0.55 && jumpLift < 0.04;
-        const lFoot = this.calibrated.leftFoot;
-        const rFoot = this.calibrated.rightFoot;
-        const lFootClearance = lFoot ? Math.max(0.05, lFoot.restWorldPos.y) : 0.065;
-        const rFootClearance = rFoot ? Math.max(0.05, rFoot.restWorldPos.y) : 0.065;
+        // Update 2D-verified persistent stance-foot pins when upright/crouching
+        const canPinFeet = torsoUprightness > 0.55 && jumpLift < 0.02;
 
         if (lFoot && rFoot && dt > 0) {
           lFoot.bone.getWorldPosition(_vA);
           rFoot.bone.getWorldPosition(_vB);
 
-          this.updateFootPinState(this.leftFootPin, _vA, lFootClearance, canPinFeet, dt);
-          this.updateFootPinState(this.rightFootPin, _vB, rFootClearance, canPinFeet, dt);
+          const lowestScrY = has2dFeet ? Math.max(lScrFootY, rScrFootY) : 0;
+          const lScrGap = has2dFeet ? Math.max(0, lowestScrY - lScrFootY) / Math.max(0.08, curScrTorsoH) : null;
+          const rScrGap = has2dFeet ? Math.max(0, lowestScrY - rScrFootY) / Math.max(0.08, curScrTorsoH) : null;
+
+          this.updateFootPinState(
+            this.leftFootPin,
+            _vA,
+            lFootClearance,
+            canPinFeet,
+            dt,
+            has2dFeet ? lScrFootX : null,
+            has2dFeet ? lScrFootY : null,
+            lScrGap,
+            curScrTorsoH,
+            screenAspect
+          );
+          this.updateFootPinState(
+            this.rightFootPin,
+            _vB,
+            rFootClearance,
+            canPinFeet,
+            dt,
+            has2dFeet ? rScrFootX : null,
+            has2dFeet ? rScrFootY : null,
+            rScrGap,
+            curScrTorsoH,
+            screenAspect
+          );
 
           // Stage A: Couple pelvis X/Z gently toward active locked foot anchor(s) so macro drift doesn't pull legs out of reach
           let corrX = 0;
@@ -961,13 +1540,12 @@ export class HumanoidRetargetSolver {
           }
 
           if (weightSum > 0.05) {
-            const avgCorrX = THREE.MathUtils.clamp(corrX / weightSum, -0.35, 0.35);
-            const avgCorrZ = THREE.MathUtils.clamp(corrZ / weightSum, -0.35, 0.35);
-            const pinAlpha = 1 - Math.exp(-16 * dt);
-            this.pelvisPinOffsetX = THREE.MathUtils.clamp(this.pelvisPinOffsetX + avgCorrX * pinAlpha, -0.65, 0.65);
-            this.pelvisPinOffsetZ = THREE.MathUtils.clamp(this.pelvisPinOffsetZ + avgCorrZ * pinAlpha, -0.65, 0.65);
+            const avgCorrX = THREE.MathUtils.clamp(corrX / weightSum, -0.38, 0.38);
+            const avgCorrZ = THREE.MathUtils.clamp(corrZ / weightSum, -0.38, 0.38);
+            const pinAlpha = 1 - Math.exp(-18 * dt);
+            this.pelvisPinOffsetX = THREE.MathUtils.clamp(this.pelvisPinOffsetX + avgCorrX * pinAlpha, -0.75, 0.75);
+            this.pelvisPinOffsetZ = THREE.MathUtils.clamp(this.pelvisPinOffsetZ + avgCorrZ * pinAlpha, -0.75, 0.75);
           } else {
-            // Smooth decay when airborne or horizontal
             const decay = Math.exp(-4.5 * dt);
             this.pelvisPinOffsetX *= decay;
             this.pelvisPinOffsetZ *= decay;
@@ -979,7 +1557,20 @@ export class HumanoidRetargetSolver {
             hipsCal.restLocalPos.z + (this.filteredRootOffset.z * settings.rootMotionScale + this.pelvisPinOffsetZ) * invScale;
           hipsCal.bone.updateMatrixWorld(true);
 
-          // Stage B: Exact Analytic 2-Bone Leg IK pins BOTH planted feet to their exact world (X, floorY, Z) spot!
+          // Stage A2: Dual-Foot Reach Guarantee!
+          // If one monocular leg guessed shorter/higher, lower pelvis just enough so BOTH planted feet reach y = 0 cleanly!
+          const reachDeficit = Math.max(
+            this.computeLegReachDeficit('leftUpperLeg', 'leftLowerLeg', 'leftFoot', this.leftFootPin),
+            this.computeLegReachDeficit('rightUpperLeg', 'rightLowerLeg', 'rightFoot', this.rightFootPin)
+          );
+          if (reachDeficit > 0.002) {
+            const drop = Math.min(0.24, reachDeficit + 0.012);
+            hipsCal.bone.position.y -= drop * invScale;
+            this.prevPelvisY = hipsCal.bone.position.y;
+            hipsCal.bone.updateMatrixWorld(true);
+          }
+
+          // Stage B: Exact Analytic 2-Bone Leg IK pins BOTH planted feet to their exact world (X, soleHeight, Z) spot!
           if (this.leftFootPin.lockWeight > 0.01) {
             this.solveTwoBoneLegIK(
               'leftUpperLeg',
@@ -1015,35 +1606,79 @@ export class HumanoidRetargetSolver {
     }
   }
 
+  private computeLegReachDeficit(
+    thighId: CanonicalBoneId,
+    shinId: CanonicalBoneId,
+    footId: CanonicalBoneId,
+    pin: FootPinState
+  ): number {
+    if (pin.lockWeight < 0.05) return 0;
+    const thighCal = this.calibrated[thighId];
+    const shinCal = this.calibrated[shinId];
+    const footCal = this.calibrated[footId];
+    if (!thighCal || !shinCal || !footCal) return 0;
+
+    thighCal.bone.getWorldPosition(_vIkHip);
+    shinCal.bone.getWorldPosition(_vIkKnee);
+    footCal.bone.getWorldPosition(_vIkAnkle);
+
+    const maxReach = (_vIkHip.distanceTo(_vIkKnee) + _vIkKnee.distanceTo(_vIkAnkle)) * 0.985;
+    _vIkTarget.lerpVectors(_vIkAnkle, pin.anchorPos, pin.lockWeight);
+    const needed = _vIkHip.distanceTo(_vIkTarget);
+    return Math.max(0, needed - maxReach);
+  }
+
   /**
-   * Hysteresis stance-foot lock detector.
-   * Captures a persistent world-space floor anchor when a foot plants low and slow, holds it firmly
-   * while standing/squatting/pivoting, and releases smoothly when the foot genuinely lifts or steps.
+   * 2D-Verified Hysteresis Stance-Foot Lock Detector.
+   * Uses pixel-accurate 2D screen-space foot elevation & velocity (when available) so BOTH standing feet
+   * lock cleanly onto y = 0 even when monocular 3D depth guesses one leg slightly higher than the other.
    */
   private updateFootPinState(
     pin: FootPinState,
     fkWorldPos: THREE.Vector3,
     floorClearance: number,
     canPin: boolean,
-    dt: number
+    dt: number,
+    scrX: number | null,
+    scrY: number | null,
+    scrGapTorso: number | null,
+    torsoH: number,
+    aspect: number
   ) {
     const heightAboveFloor = fkWorldPos.y - floorClearance;
-    const speed = pin.hasPrevFk && dt > 0.001 ? fkWorldPos.distanceTo(pin.prevFkPos) / dt : 0;
+    const speed3d = pin.hasPrevFk && dt > 0.001 ? fkWorldPos.distanceTo(pin.prevFkPos) / dt : 0;
     pin.prevFkPos.copy(fkWorldPos);
     pin.hasPrevFk = true;
+
+    let speed2d: number | null = null;
+    if (scrX !== null && scrY !== null) {
+      if (pin.hasPrevScr && dt > 0.001) {
+        const distScr = Math.hypot((scrX - pin.prevScrX) * aspect, scrY - pin.prevScrY);
+        speed2d = distScr / (Math.max(0.08, torsoH) * dt);
+      } else {
+        speed2d = 0;
+      }
+      pin.prevScrX = scrX;
+      pin.prevScrY = scrY;
+      pin.hasPrevScr = true;
+    }
 
     if (!canPin) {
       pin.locked = false;
     } else if (!pin.locked) {
-      // Engage firm foot pin when foot is close to floor and nearly stationary
-      if (heightAboveFloor < 0.09 && speed < 0.36) {
+      // Engage firm foot pin using pixel-accurate 2D stance signal (or 3D fallback)
+      const nearFloor2d = scrGapTorso !== null && scrGapTorso < 0.22 && (speed2d ?? 0) < 0.62;
+      const nearFloor3d = scrGapTorso === null && heightAboveFloor < 0.11 && speed3d < 0.42;
+      if (nearFloor2d || nearFloor3d) {
         pin.locked = true;
         pin.anchorPos.set(fkWorldPos.x, floorClearance, fkWorldPos.z);
       }
     } else {
-      // Hold lock with generous hysteresis so mocap jitter never breaks the stance pin
+      // Generous hysteresis holds the planted foot rock-solid until it genuinely lifts or steps
       const horizDrift = Math.hypot(fkWorldPos.x - pin.anchorPos.x, fkWorldPos.z - pin.anchorPos.z);
-      if (heightAboveFloor > 0.15 || speed > 0.78 || horizDrift > 0.3) {
+      const lifted2d = scrGapTorso !== null && (scrGapTorso > 0.34 || (speed2d ?? 0) > 1.35);
+      const lifted3d = scrGapTorso === null && (heightAboveFloor > 0.18 || speed3d > 0.85);
+      if (lifted2d || lifted3d || horizDrift > 0.36) {
         pin.locked = false;
       } else {
         pin.anchorPos.y = floorClearance;
@@ -1051,7 +1686,7 @@ export class HumanoidRetargetSolver {
     }
 
     const targetWeight = pin.locked ? 1.0 : 0.0;
-    const rate = pin.locked ? 24 : 14;
+    const rate = pin.locked ? 26 : 14;
     pin.lockWeight = THREE.MathUtils.lerp(pin.lockWeight, targetWeight, 1 - Math.exp(-rate * dt));
     if (pin.lockWeight < 0.005) pin.lockWeight = 0;
   }
@@ -1173,9 +1808,14 @@ export class HumanoidRetargetSolver {
     }
   }
 
-  /** Backward-compatible convenience wrapper for landmark-only callers */
-  public applyPose(worldLandmarks: PoseLandmark3D[], dt: number, settings: SolverSettings) {
-    this.applyPoseFrame({ worldLandmarks, landmarks: worldLandmarks }, dt, settings);
+  /** Backward-compatible convenience wrapper for landmark + optional live face callers */
+  public applyPose(
+    worldLandmarks: PoseLandmark3D[],
+    dt: number,
+    settings: SolverSettings,
+    faceBlendshapes?: FaceBlendshapes
+  ) {
+    this.applyPoseFrame({ worldLandmarks, landmarks: worldLandmarks, faceBlendshapes }, dt, settings);
   }
 
   private applyDirect6DoF(
@@ -1277,6 +1917,7 @@ export class HumanoidRetargetSolver {
     upperId: CanonicalBoneId,
     lowerId: CanonicalBoneId,
     handId: CanonicalBoneId,
+    handPin: HandPinState,
     shoulderPt: THREE.Vector3,
     elbowPt: THREE.Vector3,
     wristPt: THREE.Vector3,
@@ -1284,6 +1925,9 @@ export class HumanoidRetargetSolver {
     pinkyPt: THREE.Vector3,
     indexVis: number,
     pinkyVis: number,
+    scrWrist: PoseLandmark3D | null,
+    torsoH: number,
+    aspect: number,
     zOffsetRad: number,
     settings: SolverSettings,
     dt: number
@@ -1295,7 +1939,6 @@ export class HumanoidRetargetSolver {
       if (_vDir.lengthSq() > 1e-6) {
         _vDir.normalize();
         if (Math.abs(zOffsetRad) > 1e-4) {
-          // Rotate arm offset around current chest forward axis so it stays intuitive even when horizontal
           _qOffset.setFromAxisAngle(_vChestZ, zOffsetRad);
           _vDir.applyQuaternion(_qOffset).normalize();
         }
@@ -1313,7 +1956,6 @@ export class HumanoidRetargetSolver {
             const twistStrength = THREE.MathUtils.smoothstep(bendSin, 0.2, 0.48);
             this.solveSwingTwistBone(upperId, upperCal, _vDir, _vPole, 1.45, twistStrength, dt, settings.smoothing);
           } else {
-            // Nearly straight arm: pure minimal-arc swing (zero pole singularity!)
             this.solveSwingOnlyBone(upperId, upperCal, _vDir, dt, settings.smoothing);
           }
         } else {
@@ -1322,39 +1964,194 @@ export class HumanoidRetargetSolver {
       }
     }
 
-    // 2. Forearm: exact elbow->wrist swing + strictly gated, clamped palm pronation/supination
+    // 2. Forearm: exact elbow->wrist swing + smoothly blended palm pronation/supination (zero confidence-threshold snaps!)
     const lowerCal = this.calibrated[lowerId];
     const palmSpan = _vPole.copy(indexPt).sub(pinkyPt).length();
-    const hasReliablePalm =
-      settings.poleVectorTwist && indexVis > 0.62 && pinkyVis > 0.62 && palmSpan > 0.032 && palmSpan < 0.22;
+    const rawPalmTarget =
+      settings.poleVectorTwist && indexVis > 0.52 && pinkyVis > 0.52 && palmSpan > 0.032 && palmSpan < 0.22
+        ? THREE.MathUtils.clamp(Math.min(indexVis, pinkyVis), 0, 1)
+        : 0;
+    const confAlpha = dt > 0 ? 1 - Math.exp(-8 * dt) : 1;
+    handPin.palmConf = THREE.MathUtils.lerp(handPin.palmConf, rawPalmTarget, confAlpha);
 
     if (lowerCal) {
       _vDir.copy(wristPt).sub(elbowPt);
       if (_vDir.lengthSq() > 1e-6) {
         _vDir.normalize();
-        if (hasReliablePalm) {
+        if (handPin.palmConf > 0.06 && palmSpan > 0.02) {
           _vPole.divideScalar(palmSpan);
-          this.solveSwingTwistBone(lowerId, lowerCal, _vDir, _vPole, 1.25, 0.72, dt, settings.smoothing);
+          this.solveSwingTwistBone(
+            lowerId,
+            lowerCal,
+            _vDir,
+            _vPole,
+            1.15,
+            0.65 * handPin.palmConf,
+            dt,
+            settings.smoothing
+          );
         } else {
           this.solveSwingOnlyBone(lowerId, lowerCal, _vDir, dt, settings.smoothing);
         }
       }
     }
 
-    // 3. Hand: wrist -> mid(index, pinky) with gentle clamped palm roll
+    // 3. 2D-Velocity Stationary Hand Lock (2-Bone Arm IK eliminates 55cm forearm lever-arm wobble when hands hold steady!)
     const handCal = this.calibrated[handId];
-    if (handCal && (indexVis > 0.45 || pinkyVis > 0.45)) {
-      _vC.copy(indexPt).add(pinkyPt).multiplyScalar(0.5);
-      _vDir.copy(_vC).sub(wristPt);
-      if (_vDir.lengthSq() > 1e-5) {
-        _vDir.normalize();
-        if (hasReliablePalm) {
-          _vPole.copy(indexPt).sub(pinkyPt).normalize();
-          this.solveSwingTwistBone(handId, handCal, _vDir, _vPole, 1.05, 0.75, dt, settings.smoothing);
+    if (upperCal && lowerCal && handCal && dt > 0 && scrWrist && (scrWrist.visibility ?? 1) > 0.35) {
+      handCal.bone.getWorldPosition(_vIkAnkle);
+      let scrSpeed = 0;
+      if (handPin.hasPrevScr && dt > 0.001) {
+        const distScr = Math.hypot((scrWrist.x - handPin.prevScrX) * aspect, scrWrist.y - handPin.prevScrY);
+        scrSpeed = distScr / (Math.max(0.08, torsoH) * dt);
+      }
+      handPin.prevScrX = scrWrist.x;
+      handPin.prevScrY = scrWrist.y;
+      handPin.hasPrevScr = true;
+
+      if (!handPin.locked) {
+        if (scrSpeed < 0.32) {
+          handPin.locked = true;
+          handPin.anchorPos.copy(_vIkAnkle);
+        }
+      } else {
+        const drift3d = _vIkAnkle.distanceTo(handPin.anchorPos);
+        if (scrSpeed > 0.52 || drift3d > 0.16) {
+          handPin.locked = false;
         } else {
-          this.solveSwingOnlyBone(handId, handCal, _vDir, dt, settings.smoothing, 0.85);
+          // Very gently let anchor track slow intentional drift while filtering out all high-freq jitter
+          handPin.anchorPos.lerp(_vIkAnkle, 1 - Math.exp(-1.2 * dt));
         }
       }
+
+      const targetW = handPin.locked ? 0.85 : 0;
+      const wRate = handPin.locked ? 12 : 24;
+      handPin.lockWeight = THREE.MathUtils.lerp(handPin.lockWeight, targetW, 1 - Math.exp(-wRate * dt));
+      if (handPin.lockWeight < 0.01) handPin.lockWeight = 0;
+
+      if (handPin.lockWeight > 0.01) {
+        this.solveTwoBoneArmIK(upperId, lowerId, handId, handPin.anchorPos, handPin.lockWeight);
+      }
+    } else {
+      handPin.locked = false;
+      handPin.lockWeight = 0;
+      handPin.hasPrevScr = false;
+    }
+
+    // 4. Hand / Wrist: anatomically clamped alignment to forearm (max ~52° flex, extra smooth, never flips!)
+    if (handCal) {
+      const handSmooth = Math.min(0.95, settings.smoothing + 0.2);
+      _vNextDir.copy(wristPt).sub(elbowPt);
+      if (_vNextDir.lengthSq() > 1e-6) _vNextDir.normalize();
+
+      if (indexVis > 0.48 || pinkyVis > 0.48) {
+        _vC.copy(indexPt).add(pinkyPt).multiplyScalar(0.5);
+        _vDir.copy(_vC).sub(wristPt);
+        if (_vDir.lengthSq() > 1e-5) {
+          _vDir.normalize();
+          // Clamp wrist bend strictly inside natural anatomical range (~52° from forearm direction)
+          const alignDot = _vDir.dot(_vNextDir);
+          if (alignDot < 0.6) {
+            _vDir.lerp(_vNextDir, THREE.MathUtils.clamp((0.6 - alignDot) / 1.1, 0, 0.85)).normalize();
+          }
+          if (handPin.palmConf > 0.1 && palmSpan > 0.02) {
+            _vPole.copy(indexPt).sub(pinkyPt).normalize();
+            this.solveSwingTwistBone(handId, handCal, _vDir, _vPole, 0.8, 0.65 * handPin.palmConf, dt, handSmooth);
+          } else {
+            this.solveSwingOnlyBone(handId, handCal, _vDir, dt, handSmooth, 0.78);
+          }
+        }
+      } else {
+        // Occluded fingers: align hand cleanly along forearm axis
+        this.solveSwingOnlyBone(handId, handCal, _vNextDir, dt, handSmooth, 0.7);
+      }
+    }
+  }
+
+  /**
+   * Gentle Analytic 2-Bone Arm IK for Stationary Hand Locking.
+   * Preserves the actor's natural elbow bend plane while eliminating wrist wobble when hands hold steady.
+   */
+  private solveTwoBoneArmIK(
+    upperId: CanonicalBoneId,
+    lowerId: CanonicalBoneId,
+    handId: CanonicalBoneId,
+    anchorPos: THREE.Vector3,
+    weight: number
+  ) {
+    const upperCal = this.calibrated[upperId];
+    const lowerCal = this.calibrated[lowerId];
+    const handCal = this.calibrated[handId];
+    if (!upperCal || !lowerCal || !handCal) return;
+
+    upperCal.bone.getWorldPosition(_vIkHip);
+    lowerCal.bone.getWorldPosition(_vIkKnee);
+    handCal.bone.getWorldPosition(_vIkAnkle);
+
+    const len1 = _vIkHip.distanceTo(_vIkKnee);
+    const len2 = _vIkKnee.distanceTo(_vIkAnkle);
+    if (len1 < 0.05 || len2 < 0.05) return;
+
+    _vIkTarget.lerpVectors(_vIkAnkle, anchorPos, weight);
+    _vIkDir.copy(_vIkTarget).sub(_vIkHip);
+    const rawDist = _vIkDir.length();
+    if (rawDist < 1e-4) return;
+    _vIkDir.divideScalar(rawDist);
+
+    const minDist = Math.abs(len1 - len2) + 0.03;
+    const maxDist = (len1 + len2) * 0.992;
+    const d = THREE.MathUtils.clamp(rawDist, minDist, maxDist);
+
+    // Keep elbow in its current natural FK bend direction
+    _vIkBend.copy(_vIkKnee).sub(_vIkHip);
+    _vIkBend.addScaledVector(_vIkDir, -_vIkBend.dot(_vIkDir));
+    if (_vIkBend.lengthSq() < 1e-4) {
+      _vIkBend.copy(_vChestZ).negate().addScaledVector(_vIkDir, _vChestZ.dot(_vIkDir));
+      if (_vIkBend.lengthSq() < 1e-4) _vIkBend.set(0, -1, 0);
+    }
+    _vIkBend.normalize();
+
+    const cosAlpha = THREE.MathUtils.clamp((len1 * len1 + d * d - len2 * len2) / (2 * len1 * d), -1, 1);
+    const sinAlpha = Math.sqrt(Math.max(0, 1 - cosAlpha * cosAlpha));
+    _vIkNewKnee
+      .copy(_vIkHip)
+      .addScaledVector(_vIkDir, len1 * cosAlpha)
+      .addScaledVector(_vIkBend, len1 * sinAlpha);
+
+    // Rotate upper arm toward IK elbow
+    _vIkCurDir.copy(_vIkKnee).sub(_vIkHip).normalize();
+    _vIkNewDir.copy(_vIkNewKnee).sub(_vIkHip).normalize();
+    safeSetFromUnitVectors(_vIkCurDir, _vIkNewDir, _vChestZ, _qDelta);
+    upperCal.bone.getWorldQuaternion(_qIkCurWorld);
+    _qWorldTarget.copy(_qDelta).multiply(_qIkCurWorld);
+    if (upperCal.bone.parent) {
+      upperCal.bone.parent.getWorldQuaternion(_qParentWorld);
+      _qParentInv.copy(_qParentWorld).invert();
+      upperCal.bone.quaternion.copy(_qParentInv).multiply(_qWorldTarget);
+    } else {
+      upperCal.bone.quaternion.copy(_qWorldTarget);
+    }
+    upperCal.bone.updateMatrixWorld(true);
+
+    // Rotate forearm toward IK wrist anchor
+    lowerCal.bone.getWorldPosition(_vIkKnee);
+    handCal.bone.getWorldPosition(_vIkAnkle);
+    _vIkCurDir.copy(_vIkAnkle).sub(_vIkKnee);
+    _vIkNewDir.copy(_vIkTarget).sub(_vIkKnee);
+    if (_vIkCurDir.lengthSq() > 1e-6 && _vIkNewDir.lengthSq() > 1e-6) {
+      _vIkCurDir.normalize();
+      _vIkNewDir.normalize();
+      safeSetFromUnitVectors(_vIkCurDir, _vIkNewDir, _vChestZ, _qDelta);
+      lowerCal.bone.getWorldQuaternion(_qIkCurWorld);
+      _qWorldTarget.copy(_qDelta).multiply(_qIkCurWorld);
+      if (lowerCal.bone.parent) {
+        lowerCal.bone.parent.getWorldQuaternion(_qParentWorld);
+        _qParentInv.copy(_qParentWorld).invert();
+        lowerCal.bone.quaternion.copy(_qParentInv).multiply(_qWorldTarget);
+      } else {
+        lowerCal.bone.quaternion.copy(_qWorldTarget);
+      }
+      lowerCal.bone.updateMatrixWorld(true);
     }
   }
 
@@ -1521,7 +2318,11 @@ export class HumanoidRetargetSolver {
         prev = localTarget.clone();
         this.smoothedQuats[boneId] = prev;
       } else {
-        const lambda = THREE.MathUtils.lerp(42, 10, smoothing);
+        // Adaptive angular velocity damping: ultra-steady on micro-jitter (< 1.5°), responsive on real swings
+        const angDiff = prev.angleTo(localTarget);
+        const microSuppress = THREE.MathUtils.smoothstep(angDiff, 0.004, 0.045);
+        const baseLambda = THREE.MathUtils.lerp(26, 6.5, smoothing);
+        const lambda = baseLambda * (0.35 + 0.65 * microSuppress);
         const alpha = 1 - Math.exp(-lambda * dt);
         prev.slerp(localTarget, alpha);
       }

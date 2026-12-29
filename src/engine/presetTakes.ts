@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import type { MotionFrame, MotionTake, PoseLandmark3D } from '../types/mocap';
+import type { FaceBlendshapes, MotionFrame, MotionTake, PoseLandmark3D } from '../types/mocap';
 
 /**
  * Generates expressive, anatomically grounded 33-landmark 3D acting reference takes
@@ -172,7 +172,8 @@ function generateTake(
   name: string,
   duration: number,
   fps: number,
-  evaluator: (t: number, phase: number) => SkeletonAngles
+  evaluator: (t: number, phase: number) => SkeletonAngles,
+  faceEvaluator?: (t: number, phase: number) => FaceBlendshapes
 ): MotionTake {
   const count = Math.floor(duration * fps);
   const frames: MotionFrame[] = [];
@@ -181,12 +182,15 @@ function generateTake(
     const phase = (t / duration) * Math.PI * 2;
     const angles = evaluator(t, phase);
     const worldLandmarks = buildWorldLandmarksFromAngles(angles);
+    const faceBlendshapes = faceEvaluator ? faceEvaluator(t, phase) : undefined;
     frames.push({
       time: t,
       worldLandmarks,
       landmarks: projectToScreenLandmarks(worldLandmarks),
       source: 'preset',
       confidence: 0.99,
+      faceBlendshapes,
+      faceConfidence: faceBlendshapes ? 0.98 : undefined,
     });
   }
   return {
@@ -196,6 +200,8 @@ function generateTake(
     fps,
     frames,
     source: 'preset',
+    engineLabel: faceEvaluator ? 'Studio Demo + Face' : 'Studio Demo',
+    hasFaceCapture: Boolean(faceEvaluator),
     createdAt: Date.now(),
   };
 }
@@ -229,6 +235,36 @@ export function createPresetActingTakes(): MotionTake[] {
       rHipPitch: 0.06 + Math.max(0, -sway) * 0.06,
       rHipRoll: 0.07,
       rKneeBend: 0.12 + Math.max(0, -sway) * 0.08,
+    };
+  }, (t, p) => {
+    // Expressive monologue speech syllables, subtle emphasis brows, natural blinks
+    const speech =
+      Math.max(0, Math.sin(t * 7.5)) * 0.42 +
+      Math.max(0, Math.sin(t * 13.2 + 0.7)) * 0.24;
+    const phraseMask = Math.max(0, Math.sin(p * 2 - 0.25));
+    const jawOpen = Math.min(0.72, speech * (0.35 + phraseMask * 0.65));
+    const blinkCycle = t % 2.45;
+    const blink = blinkCycle < 0.14 ? Math.sin((blinkCycle / 0.14) * Math.PI) : 0;
+    const browUp = Math.max(0, Math.sin(p * 2 - 0.4)) * 0.55;
+    const smile = 0.2 + Math.max(0, Math.sin(p - 0.5)) * 0.35;
+    const lookSide = Math.sin(p * 1.0 + 0.4) * 0.35;
+    return {
+      jawOpen,
+      mouthSmileLeft: smile,
+      mouthSmileRight: smile * 0.96,
+      mouthFunnel: jawOpen * 0.35,
+      mouthPucker: Math.max(0, Math.sin(t * 4.5 + 1.1)) * 0.25 * phraseMask,
+      eyeBlinkLeft: blink,
+      eyeBlinkRight: blink,
+      browInnerUp: browUp,
+      browOuterUpLeft: browUp * 0.75,
+      browOuterUpRight: browUp * 0.75,
+      browDownLeft: Math.max(0, -Math.sin(p * 2)) * 0.22,
+      browDownRight: Math.max(0, -Math.sin(p * 2)) * 0.22,
+      eyeLookOutLeft: Math.max(0, lookSide),
+      eyeLookInRight: Math.max(0, lookSide),
+      eyeLookInLeft: Math.max(0, -lookSide),
+      eyeLookOutRight: Math.max(0, -lookSide),
     };
   });
 
@@ -321,6 +357,21 @@ export function createPresetActingTakes(): MotionTake[] {
       rHipPitch: 0.04,
       rHipRoll: 0.06,
       rKneeBend: 0.08,
+    };
+  }, (t, p) => {
+    const raise = Math.min(1, Math.max(0, Math.sin(p * 0.5) * 1.4));
+    const blinkCycle = (t + 0.8) % 2.2;
+    const blink = blinkCycle < 0.13 ? Math.sin((blinkCycle / 0.13) * Math.PI) : 0;
+    const warmSmile = 0.25 + raise * 0.62;
+    return {
+      jawOpen: raise * 0.28 * Math.max(0, Math.sin(p * 2.5)),
+      mouthSmileLeft: warmSmile,
+      mouthSmileRight: warmSmile,
+      eyeBlinkLeft: blink,
+      eyeBlinkRight: blink,
+      browInnerUp: raise * 0.35,
+      browOuterUpLeft: raise * 0.45,
+      browOuterUpRight: raise * 0.45,
     };
   });
 

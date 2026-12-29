@@ -1,18 +1,25 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { StageViewport, type StageViewportHandle } from './components/StageViewport';
 import { ActingMonitor } from './components/ActingMonitor';
+import { FaceMonitor } from './components/FaceMonitor';
+import { CompareBar } from './components/CompareBar';
 import { ControlDock, type DockTab } from './components/ControlDock';
 import { createPresetActingTakes } from './engine/presetTakes';
 import { detectWebGlCapabilities, probeWebGpuAdapter } from './engine/gpuDetect';
 import {
+  applyFaceBlendshapeSmoothing,
   applyTemporalConsistencyPass,
   checkCudaBridgeServer,
   computeReferenceScreenHip,
   generateActionMeshServerScript,
+  generateFullModelDownloaderScript,
   GpuPoseTracker,
   reconstructVideoWithActionMeshCuda,
+  reconstructVideoWithGoogleGnmCuda,
   repairLimbSwaps,
+  requestCudaModelDownload,
   stabilizeBackToCameraFlips,
+  type BrowserModelVariant,
 } from './engine/poseTracker';
 import {
   exportAnimatedGlb,
@@ -31,12 +38,15 @@ import type {
   BoneMapping,
   CameraPreset,
   CanonicalBoneId,
+  CompareMode,
   CudaServerStatus,
+  FaceBlendshapes,
   GpuCapabilities,
   MotionFrame,
   MotionTake,
   PoseLandmark3D,
   RigInfo,
+  SolverEngineMode,
   SolverSettings,
   UploadedAssetMeta,
 } from './types/mocap';
@@ -76,9 +86,10 @@ export default function App() {
   // GPU & Solver State
   const [gpuCaps, setGpuCaps] = useState<GpuCapabilities>(() => detectWebGlCapabilities());
   const [solverSettings, setSolverSettings] = useState<SolverSettings>({
-    engine: 'browser-gpu',
+    engine: 'google-gnm',
+    modelTier: 'heavy',
     cudaEndpoint: 'http://127.0.0.1:8765',
-    smoothing: 0.45,
+    smoothing: 0.58,
     footLock: true,
     rootMotionScale: 0.85,
     armOffsetDeg: 0,
@@ -88,7 +99,18 @@ export default function App() {
     poleVectorTwist: true,
     globalRootTracking: true,
     backFacingStabilizer: true,
+    captureFace: true,
+    faceExpressionGain: 1.0,
   });
+  const solverSettingsRef = useRef(solverSettings);
+  solverSettingsRef.current = solverSettings;
+  const [downloadingModelId, setDownloadingModelId] = useState<'google-gnm-v4' | 'meta-actionmesh-v2' | null>(null);
+
+  // Dual-Engine Compare State
+  const [compareMode, setCompareMode] = useState<CompareMode>('off');
+  const [compareTakeId, setCompareTakeId] = useState<string | null>(null);
+  const compareDeltaCmRef = useRef<number | null>(null);
+
   const [cudaStatus, setCudaStatus] = useState<CudaServerStatus>({
     connected: false,
     checking: false,
@@ -105,7 +127,8 @@ export default function App() {
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const recordedChunksRef = useRef<Blob[]>([]);
   const liveRecordedFramesRef = useRef<MotionFrame[]>([]);
-  const liveLandmarksRef = useRef<PoseLandmark3D[] | null>(null);
+  const liveFrameRef = useRef<MotionFrame | null>(null);
+  const activeFaceRef = useRef<FaceBlendshapes | null>(null);
   const webcamLoopIdRef = useRef<number>(0);
   const recordStartMsRef = useRef<number>(0);
   const isRecordingRef = useRef(false);
@@ -133,6 +156,23 @@ export default function App() {
     () => takes.find((t) => t.id === activeTakeId) || takes[0] || null,
     [takes, activeTakeId]
   );
+
+  // Resolve paired comparison take (prefers another engine take from the exact same source video)
+  const compareTake = useMemo(() => {
+    if (!activeTake) return null;
+    const explicit = compareTakeId ? takes.find((t) => t.id === compareTakeId && t.id !== activeTake.id) : null;
+    if (explicit) return explicit;
+    if (activeTake.sourceVideoKey) {
+      const sibling = takes.find((t) => t.id !== activeTake.id && t.sourceVideoKey === activeTake.sourceVideoKey);
+      if (sibling) return sibling;
+    }
+    return takes.find((t) => t.id !== activeTake.id) || null;
+  }, [activeTake, compareTakeId, takes]);
+
+  const hasMatchingEnginePair = useMemo(() => {
+    if (!activeTake?.sourceVideoKey) return false;
+    return takes.some((t) => t.id !== activeTake.id && t.sourceVideoKey === activeTake.sourceVideoKey);
+  }, [activeTake, takes]);
 
   const showNotice = useCallback((kind: 'info' | 'error', text: string) => {
     setNotice({ kind, text });
@@ -194,7 +234,7 @@ export default function App() {
     setIsRecording(false);
     setCountdown(null);
     setIsWebcamActive(false);
-    liveLandmarksRef.current = null;
+    liveFrameRef.current = null;
     setOverlayLandmarks(null);
 
     if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
@@ -235,10 +275,18 @@ export default function App() {
       mediaStreamRef.current = stream;
 
       const tracker = getTracker();
+      const browserTier: BrowserModelVariant =
+        solverSettingsRef.current.modelTier === 'cuda-full' ? 'heavy' : solverSettingsRef.current.modelTier;
       await tracker.initialize((msg) => {
-        setProcessingPct(60);
+        setProcessingPct(55);
         setProcessingStatus(msg);
-      });
+      }, browserTier);
+      if (solverSettingsRef.current.captureFace) {
+        await tracker.initializeFace((msg) => {
+          setProcessingPct(82);
+          setProcessingStatus(msg);
+        });
+      }
 
       setIsProcessingVideo(false);
       setMonitorMode('webcam');
@@ -259,9 +307,10 @@ export default function App() {
           const now = performance.now();
           if (videoEl.readyState >= 2 && now - lastTs >= 24) {
             lastTs = now;
-            const frame = tracker.detectVideoFrame(videoEl, now);
+            const wantFace = solverSettingsRef.current.captureFace;
+            const frame = tracker.detectVideoFrame(videoEl, now, wantFace);
             if (frame) {
-              liveLandmarksRef.current = frame.worldLandmarks;
+              liveFrameRef.current = frame;
               setOverlayLandmarks(frame.landmarks);
 
               if (isRecordingRef.current) {
@@ -375,21 +424,42 @@ export default function App() {
       saveAssetToStorage(meta, recordedBlob);
     }
 
-    // If user selected ActionMesh v2 CUDA and server is connected, process via CUDA automatically!
-    if (solverSettings.engine === 'actionmesh-v2-cuda' && cudaStatus.connected && recordedBlob) {
+    // If local NVIDIA CUDA bridge is connected AND user selected Local CUDA / ActionMesh v2, run CUDA inference
+    const useLocalCudaForRecording =
+      cudaStatus.connected &&
+      Boolean(recordedBlob) &&
+      (solverSettings.engine === 'actionmesh-v2-cuda' ||
+        (solverSettings.engine === 'google-gnm' && solverSettings.modelTier === 'cuda-full'));
+
+    if (useLocalCudaForRecording && recordedBlob) {
       try {
         setIsProcessingVideo(true);
-        const cudaTake = await reconstructVideoWithActionMeshCuda(
-          solverSettings.cudaEndpoint,
-          recordedBlob,
-          takeName,
-          30,
-          (pct, msg) => {
-            setProcessingPct(pct);
-            setProcessingStatus(msg);
-          }
-        );
-        const taggedTake: MotionTake = { ...cudaTake, assetId: videoAssetId };
+        const cudaTake =
+          solverSettings.engine === 'google-gnm'
+            ? await reconstructVideoWithGoogleGnmCuda(
+                solverSettings.cudaEndpoint,
+                recordedBlob,
+                takeName,
+                30,
+                solverSettings.captureFace,
+                (pct, msg) => {
+                  setProcessingPct(pct);
+                  setProcessingStatus(msg);
+                },
+                videoAssetId
+              )
+            : await reconstructVideoWithActionMeshCuda(
+                solverSettings.cudaEndpoint,
+                recordedBlob,
+                takeName,
+                30,
+                (pct, msg) => {
+                  setProcessingPct(pct);
+                  setProcessingStatus(msg);
+                },
+                videoAssetId
+              );
+        const taggedTake: MotionTake = { ...cudaTake, assetId: videoAssetId, sourceVideoKey: videoAssetId };
         if (videoAssetId && taggedTake.videoUrl && taggedTake.videoUrl !== recordedUrl) {
           if (recordedUrl) URL.revokeObjectURL(recordedUrl);
           bufferBlobsRef.current.set(videoAssetId, { blob: recordedBlob, objectUrl: taggedTake.videoUrl });
@@ -398,6 +468,7 @@ export default function App() {
         setTakes((prev) => [taggedTake, ...prev]);
         setActiveTakeId(taggedTake.id);
         setExportClipName(taggedTake.name.replace(/\s+/g, '_'));
+        viewportHandleRef.current?.resetAllFilters();
         currentTimeRef.current = 0;
         setCurrentTime(0);
         setSeekVersion((v) => v + 1);
@@ -406,7 +477,7 @@ export default function App() {
           setMonitorMode('video');
           setMonitorVisible(true);
         }
-        showNotice('info', `Converted "${taggedTake.name}" via local NVIDIA CUDA ActionMesh v2.`);
+        showNotice('info', `Converted "${taggedTake.name}" via local NVIDIA CUDA.`);
         return;
       } catch (err) {
         setIsProcessingVideo(false);
@@ -424,16 +495,22 @@ export default function App() {
 
     const facingStable = stabilizeBackToCameraFlips(capturedFrames);
     const repaired = repairLimbSwaps(facingStable);
-    const smoothed = applyTemporalConsistencyPass(repaired, 2);
+    const bodySmoothed = applyTemporalConsistencyPass(repaired, 3);
+    const hasFace = bodySmoothed.some((f) => Boolean(f.faceBlendshapes));
+    const smoothed = hasFace ? applyFaceBlendshapeSmoothing(bodySmoothed, 1) : bodySmoothed;
     const duration = Math.max(0.2, smoothed[smoothed.length - 1].time);
+    const isGoogleGnm = solverSettings.engine === 'google-gnm' || hasFace;
     const newTake: MotionTake = {
       id: `take-${Date.now()}`,
       assetId: videoAssetId,
-      name: takeName,
+      sourceVideoKey: videoAssetId,
+      name: isGoogleGnm ? `${takeName} (Google GNM${hasFace ? ' + Face' : ''})` : takeName,
       duration,
       fps: Math.round(smoothed.length / duration) || 30,
       frames: smoothed,
-      source: 'browser-gpu',
+      source: isGoogleGnm ? 'google-gnm-gpu' : 'browser-gpu',
+      engineLabel: isGoogleGnm ? (hasFace ? 'Google GNM + Face' : 'Google GNM') : 'Browser GPU',
+      hasFaceCapture: hasFace,
       createdAt: Date.now(),
       videoUrl: recordedUrl,
       videoBlob: recordedBlob,
@@ -443,6 +520,7 @@ export default function App() {
     setTakes((prev) => [newTake, ...prev]);
     setActiveTakeId(newTake.id);
     setExportClipName(`ActingTake_${String(takeNumber).padStart(2, '0')}`);
+    viewportHandleRef.current?.resetAllFilters();
     currentTimeRef.current = 0;
     setCurrentTime(0);
     setSeekVersion((v) => v + 1);
@@ -451,11 +529,23 @@ export default function App() {
       setMonitorMode('video');
       setMonitorVisible(true);
     }
-    showNotice('info', `Captured ${smoothed.length} GPU-tracked 3D frames (${duration.toFixed(1)}s) and retargeted to active rig.`);
-  }, [countdown, cudaStatus.connected, showNotice, solverSettings.cudaEndpoint, solverSettings.engine, stopWebcam, takes]);
+    showNotice(
+      'info',
+      `Captured ${smoothed.length} 3D frames${hasFace ? ' + 52 facial channels' : ''} (${duration.toFixed(1)}s).`
+    );
+  }, [
+    countdown,
+    cudaStatus.connected,
+    showNotice,
+    solverSettings.captureFace,
+    solverSettings.cudaEndpoint,
+    solverSettings.engine,
+    stopWebcam,
+    takes,
+  ]);
 
   // ============================================================================
-  // Upload Acting Video File (MP4 / WebM / MOV)
+  // Upload Acting Video File (MP4 / WebM / MOV) — Supports Google GNM + Meta ActionMesh v2
   // ============================================================================
 
   const handleUploadVideoFile = useCallback(
@@ -491,6 +581,10 @@ export default function App() {
 
       try {
         let take: MotionTake;
+        const browserTier: BrowserModelVariant =
+          solverSettings.modelTier === 'cuda-full' ? 'heavy' : solverSettings.modelTier;
+        const tierLabel = browserTier === 'lite' ? 'Lite' : browserTier === 'full' ? 'Full' : 'Heavy';
+
         if (solverSettings.engine === 'actionmesh-v2-cuda' && cudaStatus.connected) {
           take = await reconstructVideoWithActionMeshCuda(
             solverSettings.cudaEndpoint,
@@ -500,7 +594,29 @@ export default function App() {
             (pct, msg) => {
               setProcessingPct(pct);
               setProcessingStatus(msg);
-            }
+            },
+            assetId
+          );
+          if (take.videoUrl && take.videoUrl !== videoUrl) {
+            URL.revokeObjectURL(videoUrl);
+            bufferBlobsRef.current.set(assetId, { blob: file, objectUrl: take.videoUrl });
+          }
+        } else if (
+          solverSettings.engine === 'google-gnm' &&
+          solverSettings.modelTier === 'cuda-full' &&
+          cudaStatus.connected
+        ) {
+          take = await reconstructVideoWithGoogleGnmCuda(
+            solverSettings.cudaEndpoint,
+            file,
+            baseName,
+            30,
+            solverSettings.captureFace,
+            (pct, msg) => {
+              setProcessingPct(pct);
+              setProcessingStatus(msg);
+            },
+            assetId
           );
           if (take.videoUrl && take.videoUrl !== videoUrl) {
             URL.revokeObjectURL(videoUrl);
@@ -508,73 +624,182 @@ export default function App() {
           }
         } else {
           const tracker = getTracker();
+          const useGoogleGnm = solverSettings.engine === 'google-gnm';
+          const wantFace = useGoogleGnm && solverSettings.captureFace;
           take = await tracker.extractTakeFromVideo(
             videoUrl,
             file,
-            baseName,
+            useGoogleGnm
+              ? `${baseName} (Google GNM ${tierLabel}${wantFace ? ' + Face' : ''})`
+              : `${baseName} (Browser ${tierLabel})`,
             30,
-            2,
+            3,
             (pct, msg) => {
               setProcessingPct(pct);
               setProcessingStatus(msg);
+            },
+            {
+              includeFace: wantFace,
+              sourceType: useGoogleGnm ? 'google-gnm-gpu' : 'browser-gpu',
+              engineLabel: useGoogleGnm
+                ? `Google GNM${wantFace ? ' + Face' : ''} · Browser ${tierLabel}`
+                : `Browser GPU · ${tierLabel}`,
+              sourceVideoKey: assetId,
+              modelTier: browserTier,
             }
           );
         }
 
-        const taggedTake: MotionTake = { ...take, assetId };
-        setTakes((prev) => [taggedTake, ...prev.filter((t) => t.assetId !== assetId)]);
+        const taggedTake: MotionTake = { ...take, assetId, sourceVideoKey: assetId };
+        setTakes((prev) => [taggedTake, ...prev]);
         setActiveTakeId(taggedTake.id);
         setExportClipName(baseName.replace(/\s+/g, '_'));
+        viewportHandleRef.current?.resetAllFilters();
         currentTimeRef.current = 0;
         setCurrentTime(0);
         setSeekVersion((v) => v + 1);
         setIsPlaying(true);
         setMonitorMode('video');
         setMonitorVisible(true);
-        showNotice('info', `Extracted ${taggedTake.frames.length} 3D frames from "${fileName}".`);
+        showNotice(
+          'info',
+          `Extracted ${taggedTake.frames.length} 3D frames${taggedTake.hasFaceCapture ? ' + 52 facial channels' : ''} via ${taggedTake.engineLabel || 'GPU'}.`
+        );
       } catch (err) {
         showNotice('error', err instanceof Error ? err.message : 'Failed to extract motion from video.');
       } finally {
         setIsProcessingVideo(false);
       }
     },
-    [cudaStatus.connected, getTracker, showNotice, solverSettings.cudaEndpoint, solverSettings.engine, stopWebcam]
+    [
+      cudaStatus.connected,
+      getTracker,
+      showNotice,
+      solverSettings.captureFace,
+      solverSettings.cudaEndpoint,
+      solverSettings.engine,
+      solverSettings.modelTier,
+      stopWebcam,
+    ]
   );
 
-  const handleReprocessWithCuda = useCallback(async () => {
-    if (!activeTake?.videoBlob) return;
-    setIsProcessingVideo(true);
-    setProcessingPct(10);
-    setProcessingStatus('Sending take to local NVIDIA CUDA ActionMesh v2...');
-    try {
-      const cudaTake = await reconstructVideoWithActionMeshCuda(
-        solverSettings.cudaEndpoint,
-        activeTake.videoBlob,
-        activeTake.name.replace(/\s*\(ActionMesh v2\)$/, ''),
-        30,
-        (pct, msg) => {
-          setProcessingPct(pct);
-          setProcessingStatus(msg);
-        }
+  // 1-Click Cross-Engine Extraction on the exact same source video -> launches Side-by-Side Compare!
+  const handleRunCompareEngine = useCallback(
+    async (targetEngine: SolverEngineMode) => {
+      if (!activeTake?.videoBlob) return;
+      const sourceTake = activeTake;
+      const videoBlob = activeTake.videoBlob;
+      const sharedKey = sourceTake.sourceVideoKey || sourceTake.assetId || sourceTake.id;
+      const cleanName = sourceTake.name.replace(/\s*\((Meta ActionMesh v2|ActionMesh v2|Google GNM[^)]*|Browser GPU)\)$/, '');
+
+      setIsProcessingVideo(true);
+      setProcessingPct(10);
+      setProcessingStatus(
+        targetEngine === 'actionmesh-v2-cuda'
+          ? 'Extracting comparison take via Meta ActionMesh v2 CUDA...'
+          : 'Extracting comparison take via Google GNM + 52-Blendshape Face...'
       );
-      const taggedTake: MotionTake = { ...cudaTake, assetId: activeTake.assetId };
-      setTakes((prev) => [taggedTake, ...prev]);
-      setActiveTakeId(taggedTake.id);
-      currentTimeRef.current = 0;
-      setCurrentTime(0);
-      setSeekVersion((v) => v + 1);
-      setIsPlaying(true);
-      if (taggedTake.videoUrl) {
-        setMonitorMode('video');
-        setMonitorVisible(true);
+
+      try {
+        let newTake: MotionTake;
+        if (targetEngine === 'actionmesh-v2-cuda') {
+          newTake = await reconstructVideoWithActionMeshCuda(
+            solverSettings.cudaEndpoint,
+            videoBlob,
+            cleanName,
+            30,
+            (pct, msg) => {
+              setProcessingPct(pct);
+              setProcessingStatus(msg);
+            },
+            sharedKey
+          );
+        } else if (
+          targetEngine === 'google-gnm' &&
+          solverSettings.modelTier === 'cuda-full' &&
+          cudaStatus.connected
+        ) {
+          newTake = await reconstructVideoWithGoogleGnmCuda(
+            solverSettings.cudaEndpoint,
+            videoBlob,
+            cleanName,
+            30,
+            solverSettings.captureFace,
+            (pct, msg) => {
+              setProcessingPct(pct);
+              setProcessingStatus(msg);
+            },
+            sharedKey
+          );
+        } else {
+          const tracker = getTracker();
+          const browserTier: BrowserModelVariant =
+            solverSettings.modelTier === 'cuda-full' ? 'heavy' : solverSettings.modelTier;
+          const tierLabel = browserTier === 'lite' ? 'Lite' : browserTier === 'full' ? 'Full' : 'Heavy';
+          const videoUrl = sourceTake.videoUrl || URL.createObjectURL(videoBlob);
+          newTake = await tracker.extractTakeFromVideo(
+            videoUrl,
+            videoBlob,
+            `${cleanName} (Google GNM ${tierLabel} + Face)`,
+            30,
+            3,
+            (pct, msg) => {
+              setProcessingPct(pct);
+              setProcessingStatus(msg);
+            },
+            {
+              includeFace: true,
+              sourceType: 'google-gnm-gpu',
+              engineLabel: `Google GNM + Face · Browser ${tierLabel}`,
+              sourceVideoKey: sharedKey,
+              modelTier: browserTier,
+            }
+          );
+        }
+
+        const taggedTake: MotionTake = {
+          ...newTake,
+          assetId: sourceTake.assetId,
+          sourceVideoKey: sharedKey,
+        };
+
+        // Ensure original take also carries the shared sourceVideoKey
+        setTakes((prev) => [
+          taggedTake,
+          ...prev.map((t) => (t.id === sourceTake.id ? { ...t, sourceVideoKey: sharedKey } : t)),
+        ]);
+        setActiveTakeId(taggedTake.id);
+        setCompareTakeId(sourceTake.id);
+        setCompareMode('side-by-side');
+        viewportHandleRef.current?.resetAllFilters();
+        currentTimeRef.current = 0;
+        setCurrentTime(0);
+        setSeekVersion((v) => v + 1);
+        setIsPlaying(true);
+        if (taggedTake.videoUrl) {
+          setMonitorMode('video');
+          setMonitorVisible(true);
+        }
+        showNotice(
+          'info',
+          `Comparing ${taggedTake.engineLabel || 'Engine A'} vs ${sourceTake.engineLabel || sourceTake.name} side-by-side.`
+        );
+      } catch (err) {
+        showNotice('error', err instanceof Error ? err.message : 'Failed to extract comparison take.');
+      } finally {
+        setIsProcessingVideo(false);
       }
-      showNotice('info', `Refined "${taggedTake.name}" using local NVIDIA CUDA ActionMesh v2.`);
-    } catch (err) {
-      showNotice('error', err instanceof Error ? err.message : 'Failed to refine via CUDA bridge.');
-    } finally {
-      setIsProcessingVideo(false);
-    }
-  }, [activeTake, showNotice, solverSettings.cudaEndpoint]);
+    },
+    [
+      activeTake,
+      cudaStatus.connected,
+      getTracker,
+      showNotice,
+      solverSettings.captureFace,
+      solverSettings.cudaEndpoint,
+      solverSettings.modelTier,
+    ]
+  );
 
   // ============================================================================
   // Rigged GLB / FBX Character Loading & Buffer/Storage Management
@@ -764,9 +989,54 @@ export default function App() {
 
   const handleDownloadCudaScript = useCallback(() => {
     const script = generateActionMeshServerScript();
-    triggerDownload(new Blob([script], { type: 'text/x-python' }), 'actionmesh_v2_bridge.py');
-    showNotice('info', 'Downloaded actionmesh_v2_bridge.py — run "python actionmesh_v2_bridge.py" to auto-install and start.');
+    triggerDownload(new Blob([script], { type: 'text/x-python' }), 'actionrig_dual_bridge.py');
+    showNotice(
+      'info',
+      'Downloaded actionrig_dual_bridge.py — run "python actionrig_dual_bridge.py" to host both Meta ActionMesh v2 and Google GNM v4.'
+    );
   }, [showNotice]);
+
+  const handleDownloadFullModel = useCallback(
+    async (modelId: 'google-gnm-v4' | 'meta-actionmesh-v2') => {
+      const label = modelId === 'google-gnm-v4' ? 'Google GNM v4' : 'Meta ActionMesh v2';
+
+      // If local CUDA bridge is already connected, trigger live HuggingFace weight download directly!
+      if (cudaStatus.connected) {
+        setDownloadingModelId(modelId);
+        showNotice('info', `Downloading full ${label} weights into your local CUDA bridge...`);
+        try {
+          const res = await requestCudaModelDownload(solverSettings.cudaEndpoint, modelId);
+          setCudaStatus((prev) => ({
+            ...prev,
+            installedModels: res.installedModels ?? prev.installedModels,
+          }));
+          showNotice(res.ok ? 'info' : 'error', res.message);
+        } catch (err) {
+          showNotice(
+            'error',
+            err instanceof Error
+              ? `Could not download ${label}: ${err.message}`
+              : `Could not download ${label} on local bridge.`
+          );
+        } finally {
+          setDownloadingModelId(null);
+        }
+        return;
+      }
+
+      // Otherwise download the one-click self-installing model downloader + CUDA bridge script
+      const filename =
+        modelId === 'google-gnm-v4' ? 'install_google_gnm_v4.py' : 'install_meta_actionmesh_v2.py';
+      const script = generateFullModelDownloaderScript(modelId);
+      triggerDownload(new Blob([script], { type: 'text/x-python' }), filename);
+      setSolverSettings((prev) => ({ ...prev, modelTier: 'cuda-full' }));
+      showNotice(
+        'info',
+        `Downloaded ${filename} — run "python ${filename}" to automatically pull full ${label} weights and start your local CUDA bridge.`
+      );
+    },
+    [cudaStatus.connected, showNotice, solverSettings.cudaEndpoint]
+  );
 
   // ============================================================================
   // Bake & Export (Animated GLB / BVH / Clip JSON)
@@ -841,13 +1111,17 @@ export default function App() {
       {/* Full-Viewport Unobstructed 3D Stage */}
       <StageViewport
         activeTake={activeTake}
+        compareTake={compareTake}
+        compareMode={compareMode}
         isPlaying={isPlaying}
         isLooping={isLooping}
         playbackSpeed={playbackSpeed}
         currentTimeRef={currentTimeRef}
         masterVideoRef={monitorVideoRef}
         syncToVideo={monitorVisible && monitorMode === 'video' && Boolean(activeTake?.videoUrl)}
-        liveLandmarksRef={liveLandmarksRef}
+        liveFrameRef={liveFrameRef}
+        activeFaceRef={activeFaceRef}
+        compareDeltaCmRef={compareDeltaCmRef}
         isLiveTracking={isWebcamActive}
         solverSettings={solverSettings}
         showSkeleton={showSkeleton}
@@ -877,13 +1151,38 @@ export default function App() {
             <span>{rigInfo?.name || 'Studio Mannequin Rig'}</span>
             <span aria-hidden="true">·</span>
             <span className="font-mono-tabular">
-              {rigInfo ? `${rigInfo.mappedCount} joints retargeted` : 'Calibrating'}
+              {rigInfo ? `${rigInfo.mappedCount} joints` : 'Calibrating'}
             </span>
             <span aria-hidden="true">·</span>
-            <span className="truncate max-w-[260px]">
-              {cudaStatus.connected && solverSettings.engine === 'actionmesh-v2-cuda'
-                ? `${cudaStatus.gpuName} · ActionMesh v2`
-                : gpuCaps.rendererName}
+            <span className="truncate max-w-[300px]">
+              {activeTake?.engineLabel ||
+                (solverSettings.engine === 'google-gnm'
+                  ? 'Google GNM + Face'
+                  : solverSettings.engine === 'actionmesh-v2-cuda'
+                    ? 'Meta ActionMesh v2'
+                    : gpuCaps.rendererName)}
+            </span>
+            <span aria-hidden="true">·</span>
+            <span
+              className={`font-mono-tabular ${
+                cudaStatus.connected &&
+                (solverSettings.engine === 'actionmesh-v2-cuda' ||
+                  (solverSettings.engine === 'google-gnm' && solverSettings.modelTier === 'cuda-full'))
+                  ? 'text-emerald-400'
+                  : solverSettings.modelTier === 'cuda-full'
+                    ? 'text-amber-400'
+                    : 'text-cyan-300'
+              }`}
+            >
+              {cudaStatus.connected &&
+              (solverSettings.engine === 'actionmesh-v2-cuda' ||
+                (solverSettings.engine === 'google-gnm' && solverSettings.modelTier === 'cuda-full'))
+                ? 'Local CUDA'
+                : solverSettings.modelTier === 'lite'
+                  ? 'Browser · Lite'
+                  : solverSettings.modelTier === 'full'
+                    ? 'Browser · Full'
+                    : 'Browser · Heavy'}
             </span>
           </div>
         </div>
@@ -909,6 +1208,47 @@ export default function App() {
           </div>
         )}
       </header>
+
+      {/* Contextual Dual-Engine Compare Bar (only surfaces when comparing or when a matching engine pair exists) */}
+      <CompareBar
+        activeTake={activeTake}
+        compareTake={compareTake}
+        takes={takes}
+        compareMode={compareMode}
+        compareDeltaCmRef={compareDeltaCmRef}
+        hasMatchingEnginePair={hasMatchingEnginePair}
+        onChangeCompareMode={(mode) => {
+          setCompareMode(mode);
+          viewportHandleRef.current?.resetAllFilters();
+        }}
+        onSelectCompareTake={(id) => {
+          setCompareTakeId(id);
+          viewportHandleRef.current?.resetAllFilters();
+        }}
+      />
+
+      {/* Contextual Google GNM Face Monitor (only shown when facial capture is active) */}
+      <FaceMonitor
+        visible={
+          Boolean(
+            (isWebcamActive && solverSettings.captureFace) ||
+              activeTake?.hasFaceCapture ||
+              (compareMode !== 'off' && compareTake?.hasFaceCapture)
+          )
+        }
+        engineLabel={
+          isWebcamActive
+            ? 'Google GNM Live'
+            : activeTake?.hasFaceCapture
+              ? activeTake.engineLabel || 'Google GNM'
+              : compareTake?.engineLabel || 'Google GNM'
+        }
+        activeFaceRef={activeFaceRef}
+        onFocusFaceCamera={() => {
+          setCameraPreset('face');
+          setCameraPresetTrigger((n) => n + 1);
+        }}
+      />
 
       {/* Dismissible Corner Acting Monitor (only shown during camera capture or video review) */}
       <ActingMonitor
@@ -966,7 +1306,7 @@ export default function App() {
         activeTake={activeTake}
         onSelectTake={(id) => {
           setActiveTakeId(id);
-          viewportHandleRef.current?.getSolver()?.resetFilters();
+          viewportHandleRef.current?.resetAllFilters();
           currentTimeRef.current = 0;
           setCurrentTime(0);
           setSeekVersion((v) => v + 1);
@@ -988,7 +1328,7 @@ export default function App() {
         currentTime={currentTime}
         onSeek={(t) => {
           if (Math.abs(currentTimeRef.current - t) > 0.25) {
-            viewportHandleRef.current?.getSolver()?.resetFilters();
+            viewportHandleRef.current?.resetAllFilters();
           }
           currentTimeRef.current = t;
           setCurrentTime(t);
@@ -1005,7 +1345,13 @@ export default function App() {
         onStartRecordTake={startRecordTake}
         onStopRecordTake={stopRecordTake}
         onUploadVideoFile={handleUploadVideoFile}
-        onReprocessWithActionMeshCuda={handleReprocessWithCuda}
+        onRunCompareEngine={handleRunCompareEngine}
+        compareMode={compareMode}
+        canCompare={takes.length >= 2 && !isWebcamActive}
+        onToggleCompareMode={() => {
+          setCompareMode((prev) => (prev === 'off' ? 'side-by-side' : 'off'));
+          viewportHandleRef.current?.resetAllFilters();
+        }}
         rigInfo={rigInfo}
         boneMapping={boneMapping}
         showSkeleton={showSkeleton}
@@ -1029,10 +1375,30 @@ export default function App() {
         }}
         gpuCaps={gpuCaps}
         solverSettings={solverSettings}
-        onUpdateSolver={(patch) => setSolverSettings((prev) => ({ ...prev, ...patch }))}
+        onUpdateSolver={(patch) => {
+          setSolverSettings((prev) => {
+            const next = { ...prev, ...patch };
+            if (patch.engine === 'actionmesh-v2-cuda' && !patch.modelTier) {
+              next.modelTier = 'cuda-full';
+            } else if (patch.engine === 'browser-gpu' && next.modelTier === 'cuda-full') {
+              next.modelTier = 'heavy';
+            }
+            return next;
+          });
+          if (patch.captureFace && isWebcamActive) {
+            getTracker().initializeFace().catch(() => {});
+          }
+          if (patch.modelTier && patch.modelTier !== 'cuda-full' && isWebcamActive) {
+            getTracker()
+              .initialize(undefined, patch.modelTier)
+              .catch(() => {});
+          }
+        }}
         cudaStatus={cudaStatus}
         onTestCudaBridge={handleTestCudaBridge}
         onDownloadCudaScript={handleDownloadCudaScript}
+        downloadingModelId={downloadingModelId}
+        onDownloadFullModel={handleDownloadFullModel}
         exportFps={exportFps}
         onChangeExportFps={setExportFps}
         exportClipName={exportClipName}
