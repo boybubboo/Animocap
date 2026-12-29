@@ -194,8 +194,11 @@ def _try_install_gsplat_wheel(torch_ver: str, cuda_mm: str, env: dict[str, str])
     return False
 
 
-def _patch_gsplat_for_windows_cpp20(gsplat_dir: Path) -> None:
-    """Patch C++17 flags to C++20 across all gsplat build scripts (PyTorch 2.7+ headers require C++20)."""
+def _patch_gsplat_for_windows_cpp20(gsplat_dir: Path) -> bool:
+    """Patch C++17 flags to C++20 across all gsplat build scripts (PyTorch 2.7+ headers require C++20).
+
+    Returns True if any build file was modified.
+    """
     patched_files: list[str] = []
     targets: list[Path] = []
     for candidate in (
@@ -228,8 +231,79 @@ def _patch_gsplat_for_windows_cpp20(gsplat_dir: Path) -> None:
 
     if patched_files:
         log_print(f"  [OK] Patched C++17 -> C++20 in: {', '.join(patched_files)}")
+        return True
+    log_print("  [OK] No C++17 flags remaining in gsplat build scripts.")
+    return False
+
+
+_CEIL_DIV_COMPAT_HEADER = """#pragma once
+// ActionRig Studio polyfill: cuda::ceil_div was added in CUDA 12.8 / CCCL 2.8.
+#include <cuda_runtime.h>
+#include <type_traits>
+
+#if !defined(ACTIONRIG_CUDA_CEIL_DIV_POLYFILL) && (!defined(CUDART_VERSION) || (CUDART_VERSION < 12080))
+#define ACTIONRIG_CUDA_CEIL_DIV_POLYFILL
+namespace cuda {
+template <typename T, typename U>
+[[nodiscard]] __host__ __device__ constexpr std::common_type_t<T, U>
+ceil_div(T value, U divisor) noexcept {
+    using R = std::common_type_t<T, U>;
+    const R a = static_cast<R>(value);
+    const R b = static_cast<R>(divisor);
+    if (a == static_cast<R>(0)) {
+        return static_cast<R>(0);
+    }
+    return (a - static_cast<R>(1)) / b + static_cast<R>(1);
+}
+} // namespace cuda
+#endif
+"""
+
+
+def _patch_gsplat_cuda_ceil_div(gsplat_dir: Path) -> None:
+    """Inject a CUDA < 12.8 polyfill for cuda::ceil_div into gsplat CUDA sources that use it."""
+    inc_dir = gsplat_dir / "gsplat" / "cuda" / "include"
+    csrc_dir = gsplat_dir / "gsplat" / "cuda" / "csrc"
+    if not inc_dir.exists() or not csrc_dir.exists():
+        return
+
+    compat_header = inc_dir / "actionrig_cuda_compat.h"
+    if not compat_header.exists() or compat_header.read_text(encoding="utf-8", errors="replace") != _CEIL_DIV_COMPAT_HEADER:
+        compat_header.write_text(_CEIL_DIV_COMPAT_HEADER, encoding="utf-8")
+
+    include_line = '#include "actionrig_cuda_compat.h"\n'
+    patched: list[str] = []
+    for ext in ("*.cu", "*.cuh", "*.h", "*.cpp"):
+        for root in (csrc_dir, inc_dir):
+            for path in root.rglob(ext):
+                if path == compat_header or "third_party" in path.parts:
+                    continue
+                try:
+                    txt = path.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    continue
+                if "ceil_div" not in txt or "actionrig_cuda_compat.h" in txt:
+                    continue
+                lines = txt.splitlines(keepends=True)
+                insert_idx = 0
+                for idx, line in enumerate(lines):
+                    stripped = line.lstrip()
+                    if stripped.startswith("#include"):
+                        if "<cuda/cmath>" in stripped:
+                            insert_idx = idx + 1
+                            break
+                        insert_idx = idx
+                        break
+                    if stripped.startswith("#pragma once"):
+                        insert_idx = idx + 1
+                lines.insert(insert_idx, include_line)
+                path.write_text("".join(lines), encoding="utf-8")
+                patched.append(str(path.relative_to(gsplat_dir)))
+
+    if patched:
+        log_print(f"  [OK] Added CUDA 12.6 cuda::ceil_div polyfill to: {', '.join(patched)}")
     else:
-        log_print("  [OK] No C++17 flags remaining in gsplat build scripts.")
+        log_print("  [OK] cuda::ceil_div polyfill already applied.")
 
 
 def find_cuda_bin(preferred_mm: str) -> Path | None:
@@ -518,12 +592,14 @@ def main() -> int:
                 run_stream(["git", "submodule", "sync", "--recursive"], env=env, cwd=gsplat_dir)
                 run_stream(["git", "submodule", "update", "--init", "--recursive", "--force"], env=env, cwd=gsplat_dir)
 
-            _patch_gsplat_for_windows_cpp20(gsplat_dir)
+            cpp20_changed = _patch_gsplat_for_windows_cpp20(gsplat_dir)
+            _patch_gsplat_cuda_ceil_div(gsplat_dir)
 
-            # Clear stale build artifacts so ninja does not reuse broken C++17 outputs
-            for stale in (gsplat_dir / "build", gsplat_dir / "gsplat.egg-info"):
-                if stale.exists():
-                    shutil.rmtree(stale, ignore_errors=True)
+            # Clear stale build artifacts only if C++ standard flags changed
+            if cpp20_changed:
+                for stale in (gsplat_dir / "build", gsplat_dir / "gsplat.egg-info"):
+                    if stale.exists():
+                        shutil.rmtree(stale, ignore_errors=True)
 
             env["MAX_JOBS"] = "2"
             env["BUILD_NO_CUDA"] = "0"
