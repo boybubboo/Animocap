@@ -6,6 +6,7 @@ import {
   type PoseLandmarkerResult,
 } from '@mediapipe/tasks-vision';
 import type {
+  BrowserModelRuntimeStatus,
   CudaServerStatus,
   FaceBlendshapes,
   MotionFrame,
@@ -38,6 +39,36 @@ export class GpuPoseTracker {
   private modelVariant: BrowserModelVariant = 'heavy';
   private requestedVariant: BrowserModelVariant = 'heavy';
   private rotCanvas: HTMLCanvasElement | null = null;
+  private statusListeners = new Set<(status: BrowserModelRuntimeStatus) => void>();
+  private runtimeStatus: BrowserModelRuntimeStatus = {
+    poseState: 'idle',
+    loadedPoseTier: null,
+    loadingPoseTier: null,
+    delegate: null,
+    faceState: 'idle',
+    statusMessage: null,
+    error: null,
+  };
+
+  public getRuntimeStatus(): BrowserModelRuntimeStatus {
+    return { ...this.runtimeStatus };
+  }
+
+  public onStatusChange(listener: (status: BrowserModelRuntimeStatus) => void): () => void {
+    this.statusListeners.add(listener);
+    listener(this.getRuntimeStatus());
+    return () => {
+      this.statusListeners.delete(listener);
+    };
+  }
+
+  private updateRuntimeStatus(patch: Partial<BrowserModelRuntimeStatus>) {
+    this.runtimeStatus = { ...this.runtimeStatus, ...patch };
+    const snap = this.getRuntimeStatus();
+    for (const listener of this.statusListeners) {
+      listener(snap);
+    }
+  }
 
   public getStatus(): { ready: boolean; faceReady: boolean; delegate: 'GPU' | 'CPU'; variant: BrowserModelVariant } {
     return {
@@ -52,7 +83,17 @@ export class GpuPoseTracker {
     onStatus?: (msg: string) => void,
     requestedTier: BrowserModelVariant = 'heavy'
   ): Promise<PoseLandmarker> {
-    if (this.landmarker && this.modelVariant === requestedTier) return this.landmarker;
+    if (this.landmarker && this.modelVariant === requestedTier) {
+      this.updateRuntimeStatus({
+        poseState: 'loaded',
+        loadedPoseTier: this.modelVariant,
+        loadingPoseTier: null,
+        delegate: this.delegateUsed,
+        statusMessage: null,
+        error: null,
+      });
+      return this.landmarker;
+    }
     if (this.initPromise && this.requestedVariant === requestedTier) return this.initPromise;
 
     // Wait for any prior initialization before swapping tiers
@@ -72,10 +113,27 @@ export class GpuPoseTracker {
     }
 
     this.requestedVariant = requestedTier;
+    const tierLabels: Record<BrowserModelVariant, string> = {
+      lite: 'Lite (5 MB)',
+      full: 'Full (9 MB)',
+      heavy: 'Heavy (30 MB)',
+    };
+
+    const report = (msg: string) => {
+      onStatus?.(msg);
+      this.updateRuntimeStatus({ statusMessage: msg });
+    };
+
+    this.updateRuntimeStatus({
+      poseState: 'loading',
+      loadingPoseTier: requestedTier,
+      statusMessage: `Preparing ${tierLabels[requestedTier]} model...`,
+      error: null,
+    });
 
     this.initPromise = (async () => {
       if (!this.visionInstance) {
-        onStatus?.('Loading WebGPU / WebGL2 vision runtime...');
+        report('Loading WebGPU / WebGL2 vision runtime...');
         this.visionInstance = await FilesetResolver.forVisionTasks(WASM_CDN);
       }
       const vision = this.visionInstance;
@@ -84,11 +142,6 @@ export class GpuPoseTracker {
         lite: LITE_MODEL_URL,
         full: FULL_MODEL_URL,
         heavy: HEAVY_MODEL_URL,
-      };
-      const tierLabels: Record<BrowserModelVariant, string> = {
-        lite: 'Lite (5 MB)',
-        full: 'Full (9 MB)',
-        heavy: 'Heavy (30 MB)',
       };
 
       const attempts: Array<{ url: string; delegate: 'GPU' | 'CPU'; variant: BrowserModelVariant }> = [
@@ -103,7 +156,7 @@ export class GpuPoseTracker {
       let lastErr: unknown = null;
       for (const attempt of attempts) {
         try {
-          onStatus?.(`Initializing ${tierLabels[attempt.variant]} 3D pose model on ${attempt.delegate}...`);
+          report(`Loading ${tierLabels[attempt.variant]} pose weights on ${attempt.delegate}...`);
           const instance = await PoseLandmarker.createFromOptions(vision, {
             baseOptions: {
               modelAssetPath: attempt.url,
@@ -122,6 +175,14 @@ export class GpuPoseTracker {
           this.delegateUsed = attempt.delegate;
           this.modelVariant = attempt.variant;
           this.initPromise = null;
+          this.updateRuntimeStatus({
+            poseState: 'loaded',
+            loadedPoseTier: attempt.variant,
+            loadingPoseTier: null,
+            delegate: attempt.delegate,
+            statusMessage: null,
+            error: null,
+          });
           return instance;
         } catch (err) {
           lastErr = err;
@@ -129,7 +190,14 @@ export class GpuPoseTracker {
       }
 
       this.initPromise = null;
-      throw lastErr instanceof Error ? lastErr : new Error('Could not initialize GPU pose landmarker');
+      const errMsg = lastErr instanceof Error ? lastErr.message : 'Could not initialize browser pose model';
+      this.updateRuntimeStatus({
+        poseState: 'error',
+        loadingPoseTier: null,
+        statusMessage: null,
+        error: errMsg,
+      });
+      throw lastErr instanceof Error ? lastErr : new Error(errMsg);
     })();
 
     return this.initPromise;
@@ -227,18 +295,32 @@ export class GpuPoseTracker {
    * on the same GPU vision runtime for Google GNM + Face performance capture.
    */
   public async initializeFace(onStatus?: (msg: string) => void): Promise<FaceLandmarker | null> {
-    if (this.faceLandmarker) return this.faceLandmarker;
+    if (this.faceLandmarker) {
+      this.updateRuntimeStatus({ faceState: 'loaded', statusMessage: null });
+      return this.faceLandmarker;
+    }
     if (this.faceInitPromise) return this.faceInitPromise;
+
+    this.updateRuntimeStatus({
+      faceState: 'loading',
+      statusMessage: 'Loading 52-blendshape Face tracker...',
+    });
 
     this.faceInitPromise = (async () => {
       if (!this.visionInstance) {
-        await this.initialize(onStatus);
+        await this.initialize(onStatus, this.requestedVariant);
       }
-      if (!this.visionInstance) return null;
+      if (!this.visionInstance) {
+        this.faceInitPromise = null;
+        this.updateRuntimeStatus({ faceState: 'error', statusMessage: null });
+        return null;
+      }
 
       for (const delegate of ['GPU', 'CPU'] as const) {
         try {
-          onStatus?.(`Loading Google Face 52-Blendshape tracker (${delegate})...`);
+          const msg = `Loading Google Face 52-Blendshape tracker (${delegate})...`;
+          onStatus?.(msg);
+          this.updateRuntimeStatus({ statusMessage: msg });
           const fl = await FaceLandmarker.createFromOptions(this.visionInstance, {
             baseOptions: {
               modelAssetPath: FACE_MODEL_URL,
@@ -253,12 +335,14 @@ export class GpuPoseTracker {
             minTrackingConfidence: 0.35,
           });
           this.faceLandmarker = fl;
+          this.updateRuntimeStatus({ faceState: 'loaded', statusMessage: null });
           return fl;
         } catch {
           // Try next delegate
         }
       }
       this.faceInitPromise = null;
+      this.updateRuntimeStatus({ faceState: 'error', statusMessage: null });
       return null;
     })();
 
@@ -856,12 +940,15 @@ export function repairLimbSwaps(frames: MotionFrame[]): MotionFrame[] {
     checkAndFixChain(prevW, curW, curS, legPairs, 23, 24);
   }
 
-  // Second pass: suppress isolated 1-frame low-visibility limb teleports
+  // Second pass: suppress isolated 1-frame low-visibility limb teleports in BOTH 3D world and 2D screen landmarks
   const limbJoints = [13, 14, 15, 16, 17, 18, 19, 20, 25, 26, 27, 28];
   for (let i = 1; i < out.length - 1; i++) {
     const prevW = out[i - 1].worldLandmarks;
     const curW = out[i].worldLandmarks;
     const nextW = out[i + 1].worldLandmarks;
+    const prevS = out[i - 1].landmarks;
+    const curS = out[i].landmarks;
+    const nextS = out[i + 1].landmarks;
     if (prevW.length < 33 || curW.length < 33 || nextW.length < 33) continue;
 
     for (const j of limbJoints) {
@@ -873,6 +960,11 @@ export function repairLimbSwaps(frames: MotionFrame[]): MotionFrame[] {
         curW[j].x = (prevW[j].x + nextW[j].x) * 0.5;
         curW[j].y = (prevW[j].y + nextW[j].y) * 0.5;
         curW[j].z = (prevW[j].z + nextW[j].z) * 0.5;
+        if (prevS[j] && curS[j] && nextS[j]) {
+          curS[j].x = (prevS[j].x + nextS[j].x) * 0.5;
+          curS[j].y = (prevS[j].y + nextS[j].y) * 0.5;
+          curS[j].z = (prevS[j].z + nextS[j].z) * 0.5;
+        }
       }
     }
   }
@@ -883,7 +975,21 @@ export function repairLimbSwaps(frames: MotionFrame[]): MotionFrame[] {
 export function computeReferenceScreenHip(
   frames: MotionFrame[],
   aspect = 16 / 9
-): { x: number; y: number; torsoHeight: number; aspect?: number; floorY?: number } | undefined {
+): {
+  x: number;
+  y: number;
+  torsoHeight: number;
+  aspect?: number;
+  floorY?: number;
+  actorLimbRatios?: {
+    shoulderWidth: number;
+    hipWidth: number;
+    upperArm: number;
+    forearm: number;
+    thigh: number;
+    shin: number;
+  };
+} | undefined {
   const sampleCount = Math.min(12, frames.length);
   let sx = 0;
   let sy = 0;
@@ -913,9 +1019,30 @@ export function computeReferenceScreenHip(
 
   if (valid === 0) return undefined;
 
+  const refTorsoH = st / valid;
+  const metersPerScreen = 0.48 / Math.max(0.08, refTorsoH);
+
   // Estimate standing 2D floor line (85th percentile of lowest visible foot Y across the take)
+  // AND auto-measure the actor's true un-foreshortened limb lengths (90th percentile across the clip)
   const footFloorSamples: number[] = [];
+  const shW: number[] = [];
+  const hipW: number[] = [];
+  const uArm: number[] = [];
+  const fArm: number[] = [];
+  const thigh: number[] = [];
+  const shin: number[] = [];
+
+  const seg2d = (lms: PoseLandmark3D[], a: number, b: number, out: number[]) => {
+    const la = lms[a];
+    const lb = lms[b];
+    if (!la || !lb) return;
+    if ((la.visibility ?? 1) < 0.45 || (lb.visibility ?? 1) < 0.45) return;
+    const len = Math.hypot((la.x - lb.x) * aspect, la.y - lb.y) * metersPerScreen;
+    if (len > 0.05 && len < 0.9) out.push(len);
+  };
+
   const footIndices = [27, 28, 29, 30, 31, 32];
+  const step = Math.max(1, Math.floor(frames.length / 120));
   for (let i = 0; i < frames.length; i++) {
     const lms = frames[i].landmarks;
     if (!lms || lms.length < 33) continue;
@@ -929,6 +1056,18 @@ export function computeReferenceScreenHip(
     if (Number.isFinite(lowestY)) {
       footFloorSamples.push(lowestY);
     }
+    if (i % step === 0) {
+      seg2d(lms, 11, 12, shW);
+      seg2d(lms, 23, 24, hipW);
+      seg2d(lms, 11, 13, uArm);
+      seg2d(lms, 12, 14, uArm);
+      seg2d(lms, 13, 15, fArm);
+      seg2d(lms, 14, 16, fArm);
+      seg2d(lms, 23, 25, thigh);
+      seg2d(lms, 24, 26, thigh);
+      seg2d(lms, 25, 27, shin);
+      seg2d(lms, 26, 28, shin);
+    }
   }
 
   let floorY: number | undefined;
@@ -937,7 +1076,28 @@ export function computeReferenceScreenHip(
     floorY = footFloorSamples[Math.floor(footFloorSamples.length * 0.85)];
   }
 
-  return { x: sx / valid, y: sy / valid, torsoHeight: st / valid, aspect, floorY };
+  const p90 = (arr: number[], fallback: number, minV: number, maxV: number) => {
+    if (arr.length < 3) return fallback;
+    arr.sort((a, b) => a - b);
+    const val = arr[Math.floor(arr.length * 0.9)];
+    return Math.max(minV, Math.min(maxV, val));
+  };
+
+  return {
+    x: sx / valid,
+    y: sy / valid,
+    torsoHeight: refTorsoH,
+    aspect,
+    floorY,
+    actorLimbRatios: {
+      shoulderWidth: p90(shW, 0.36, 0.26, 0.5),
+      hipWidth: p90(hipW, 0.23, 0.16, 0.34),
+      upperArm: p90(uArm, 0.29, 0.22, 0.4),
+      forearm: p90(fArm, 0.26, 0.2, 0.36),
+      thigh: p90(thigh, 0.43, 0.34, 0.55),
+      shin: p90(shin, 0.41, 0.32, 0.52),
+    },
+  };
 }
 
 function median3(a: number, b: number, c: number): number {
@@ -950,10 +1110,10 @@ function median3(a: number, b: number, c: number): number {
 }
 
 /**
- * Zero-phase Median Spike Filter + Savitzky-Golay / Gaussian bidirectional temporal pass
- * across BOTH worldLandmarks and screen-space landmarks for silky smooth 3D + root tracking.
+ * Zero-phase Median Spike Filter + Light Gaussian bidirectional temporal pass
+ * across BOTH worldLandmarks and screen-space landmarks (preserves crisp acting beats without over-blurring).
  */
-export function applyTemporalConsistencyPass(frames: MotionFrame[], passes = 3): MotionFrame[] {
+export function applyTemporalConsistencyPass(frames: MotionFrame[], passes = 2): MotionFrame[] {
   if (frames.length < 3 || passes <= 0) return frames;
 
   let current = frames.map((f) => ({
@@ -988,10 +1148,12 @@ export function applyTemporalConsistencyPass(frames: MotionFrame[], passes = 3):
   }
   current = despiked;
 
-  const weights = [0.12, 0.23, 0.3, 0.23, 0.12];
+  // Tighter Gaussian kernel avoids double-damping with live One-Euro landmark filtering
+  const weights = [0.06, 0.22, 0.44, 0.22, 0.06];
   const half = 2;
+  const effectivePasses = Math.min(2, passes);
 
-  for (let p = 0; p < passes; p++) {
+  for (let p = 0; p < effectivePasses; p++) {
     const next = current.map((f) => ({
       ...f,
       worldLandmarks: f.worldLandmarks.map((l) => ({ ...l })),
@@ -1115,13 +1277,33 @@ export function applyFaceBlendshapeSmoothing(frames: MotionFrame[], passes = 1):
 // ============================================================================
 
 export async function checkCudaBridgeServer(endpoint: string): Promise<CudaServerStatus> {
-  const cleanUrl = endpoint.replace(/\/+$/, '');
+  const cleanUrl = endpoint.trim().replace(/\/+$/, '');
+  const startedAt = performance.now();
+  const checkedAt = Date.now();
+  if (!cleanUrl) {
+    return {
+      connected: false,
+      checking: false,
+      gpuName: null,
+      vramGb: null,
+      modelLoaded: null,
+      error: 'Enter a local bridge URL (for example http://127.0.0.1:8765).',
+      lastCheckedAt: checkedAt,
+      latencyMs: null,
+    };
+  }
+
   const controller = new AbortController();
   const timeout = window.setTimeout(() => controller.abort(), 3500);
 
   try {
-    const res = await fetch(`${cleanUrl}/health`, { signal: controller.signal });
+    const res = await fetch(`${cleanUrl}/health`, {
+      signal: controller.signal,
+      mode: 'cors',
+      cache: 'no-store',
+    });
     window.clearTimeout(timeout);
+    const latencyMs = Math.max(1, Math.round(performance.now() - startedAt));
     if (!res.ok) {
       return {
         connected: false,
@@ -1129,7 +1311,9 @@ export async function checkCudaBridgeServer(endpoint: string): Promise<CudaServe
         gpuName: null,
         vramGb: null,
         modelLoaded: null,
-        error: `Server responded with HTTP ${res.status}`,
+        error: `Bridge responded with HTTP ${res.status} at ${cleanUrl}/health`,
+        lastCheckedAt: Date.now(),
+        latencyMs,
       };
     }
     const data = await res.json();
@@ -1149,13 +1333,27 @@ export async function checkCudaBridgeServer(endpoint: string): Promise<CudaServe
           }
         : undefined,
       error: null,
+      lastCheckedAt: Date.now(),
+      latencyMs,
     };
   } catch (err) {
     window.clearTimeout(timeout);
+    const latencyMs = Math.max(1, Math.round(performance.now() - startedAt));
+    let isInIframe = false;
+    try {
+      isInIframe = typeof window !== 'undefined' && window.self !== window.top;
+    } catch {
+      isInIframe = true;
+    }
+    const isLoopback = /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/|$)/i.test(cleanUrl);
     const msg =
       err instanceof Error && err.name === 'AbortError'
-        ? 'Connection timed out (start actionrig_dual_bridge.py locally)'
-        : 'Local CUDA server not reachable on this URL';
+        ? `Timed out waiting for ${cleanUrl} — make sure actionrig_dual_bridge.py is running.`
+        : isInIframe && isLoopback
+          ? `Chrome blocked ${cleanUrl} inside HTTPS preview. Use a free HTTPS tunnel (cloudflared) or open Site settings → Insecure content → Allow.`
+          : isLoopback
+            ? `Chrome blocked or couldn't reach ${cleanUrl}. Use an HTTPS tunnel URL (cloudflared) or set Chrome Site settings → Insecure content → Allow.`
+            : `No server responding at ${cleanUrl} — check that your bridge or tunnel is still running.`;
     return {
       connected: false,
       checking: false,
@@ -1163,6 +1361,8 @@ export async function checkCudaBridgeServer(endpoint: string): Promise<CudaServe
       vramGb: null,
       modelLoaded: null,
       error: msg,
+      lastCheckedAt: Date.now(),
+      latencyMs,
     };
   }
 }
@@ -1487,15 +1687,19 @@ app.add_middleware(
 
 @app.middleware("http")
 async def allow_private_network_access(request: Request, call_next):
-    """Allow HTTPS preview to reach local 127.0.0.1 bridge in Chrome/Edge."""
+    """Allow HTTPS app & embedded previews to reach local 127.0.0.1 bridge in Chrome/Edge."""
+    origin = request.headers.get("origin") or "*"
+    req_headers = request.headers.get("access-control-request-headers") or "*"
     if request.method == "OPTIONS":
         resp = Response(status_code=204)
     else:
         resp = await call_next(request)
-    resp.headers["Access-Control-Allow-Origin"] = "*"
+    resp.headers["Access-Control-Allow-Origin"] = origin
+    resp.headers["Vary"] = "Origin"
     resp.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
-    resp.headers["Access-Control-Allow-Headers"] = "*"
+    resp.headers["Access-Control-Allow-Headers"] = req_headers
     resp.headers["Access-Control-Allow-Private-Network"] = "true"
+    resp.headers["Access-Control-Max-Age"] = "86400"
     return resp
 
 

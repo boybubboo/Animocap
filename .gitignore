@@ -6,3 +6,9 @@ coverage/
 *.log
 .env*
 !.env.example
+.actionmesh_venv/
+.actionmesh_models/
+local_bridge/repos/
+__pycache__/
+*.pyc
+

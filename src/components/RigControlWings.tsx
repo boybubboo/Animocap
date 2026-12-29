@@ -17,12 +17,14 @@ import {
   type BoneMapping,
   type BoneOffsetConfig,
   type CanonicalBoneId,
+  type RigInfo,
   type RigStructureOffsets,
   type SolverSettings,
 } from '../types/mocap';
 
 interface RigControlWingsProps {
   visible: boolean;
+  rigInfo: RigInfo | null;
   solverSettings: SolverSettings;
   boneMapping: BoneMapping;
   canCaptureStillPose: boolean;
@@ -191,6 +193,7 @@ function PrecisionSlider({
  */
 export function RigControlWings({
   visible,
+  rigInfo,
   solverSettings,
   boneMapping,
   canCaptureStillPose,
@@ -205,10 +208,20 @@ export function RigControlWings({
 }: RigControlWingsProps) {
   const [leftCollapsed, setLeftCollapsed] = useState(false);
   const [rightCollapsed, setRightCollapsed] = useState(false);
+  const [diagExpanded, setDiagExpanded] = useState(false);
   const [selectedBone, setSelectedBone] = useState<CanonicalBoneId>('leftUpperArm');
   const [mirrorSymmetry, setMirrorSymmetry] = useState(true);
 
   if (!visible) return null;
+
+  const diag = rigInfo?.diagnostics;
+  const showRigDiagnostics = Boolean(
+    rigInfo &&
+      diag &&
+      (rigInfo.format !== 'procedural' ||
+        diag.notes.length > 0 ||
+        diag.unmappedCoreBones.length > 0)
+  );
 
   const structure = solverSettings.rigStructure || DEFAULT_RIG_STRUCTURE;
   const isStructureModified =
@@ -410,6 +423,72 @@ export function RigControlWings({
                 onChange={(v) => onUpdateStructure({ depthGain: v })}
               />
             </div>
+
+            {showRigDiagnostics && rigInfo && diag && (
+              <>
+                <div className="h-px bg-slate-800/80" />
+                <div className="space-y-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setDiagExpanded((e) => !e)}
+                    className="w-full flex items-center justify-between text-[11px] text-slate-400 hover:text-slate-200 transition-colors"
+                  >
+                    <span className="font-medium text-slate-300">Rig Diagnostics</span>
+                    <span className="flex items-center gap-1 font-mono-tabular text-[10px]">
+                      <span
+                        className={
+                          diag.unmappedCoreBones.length > 0
+                            ? 'text-amber-300'
+                            : diag.notes.length > 0
+                              ? 'text-cyan-300'
+                              : 'text-emerald-400'
+                        }
+                      >
+                        {diag.unmappedCoreBones.length > 0
+                          ? `${diag.unmappedCoreBones.length} unmapped`
+                          : diag.notes.length > 0
+                            ? `${diag.notes.length} auto-fit`
+                            : 'Aligned'}
+                      </span>
+                      {diagExpanded ? (
+                        <ChevronUp className="w-3 h-3 text-slate-500" />
+                      ) : (
+                        <ChevronDown className="w-3 h-3 text-slate-500" />
+                      )}
+                    </span>
+                  </button>
+
+                  {diagExpanded && (
+                    <div className="space-y-1 text-[10px] text-slate-400 leading-relaxed pt-0.5">
+                      <div className="flex items-center justify-between">
+                        <span>Bind Pose</span>
+                        <span className="font-mono-tabular text-slate-200">{rigInfo.detectedRestPose}</span>
+                      </div>
+                      <div className="flex items-center justify-between">
+                        <span>Hips Scale</span>
+                        <span className="font-mono-tabular text-slate-200">
+                          {diag.hipsParentWorldScale.toFixed(2)}×
+                        </span>
+                      </div>
+                      {diag.facingCorrected180 && (
+                        <div className="text-cyan-300/90">Auto-rotated reversed −Z rig 180°</div>
+                      )}
+                      {diag.armatureScaleDetected && (
+                        <div className="text-cyan-300/90">Compensated Armature unit scale</div>
+                      )}
+                      {diag.bindElbowPlaneDetected && (
+                        <div className="text-cyan-300/90">Locked bind-pose elbow bend plane</div>
+                      )}
+                      {diag.unmappedCoreBones.length > 0 && (
+                        <div className="text-amber-300/90">
+                          Unmapped: {diag.unmappedCoreBones.join(', ')}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              </>
+            )}
           </div>
         )}
       </aside>

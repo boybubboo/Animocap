@@ -1,16 +1,21 @@
 import { useRef, useState } from 'react';
 import {
+  AlertCircle,
   Camera,
   Check,
+  CheckCircle2,
   ChevronDown,
   ChevronUp,
+  CircleDashed,
   Columns2,
   Copy,
   Cpu,
   Download,
+  ExternalLink,
   Eye,
   Film,
   FolderOpen,
+  Loader2,
   Pause,
   Play,
   RefreshCw,
@@ -28,6 +33,7 @@ import { formatBytes } from '../engine/assetStorage';
 import {
   CANONICAL_BONE_LIST,
   type BoneMapping,
+  type BrowserModelRuntimeStatus,
   type CameraPreset,
   type CanonicalBoneId,
   type CompareMode,
@@ -102,6 +108,10 @@ interface ControlDockProps {
   solverSettings: SolverSettings;
   onUpdateSolver: (patch: Partial<SolverSettings>) => void;
   cudaStatus: CudaServerStatus;
+  cudaAutoRetry: boolean;
+  onToggleCudaAutoRetry: () => void;
+  browserModelStatus: BrowserModelRuntimeStatus;
+  onPreloadBrowserModel: () => void;
   onTestCudaBridge: () => void;
   onDownloadCudaScript: () => void;
   downloadingModelId: 'google-gnm-v4' | 'meta-actionmesh-v2' | null;
@@ -183,6 +193,10 @@ export function ControlDock(props: ControlDockProps) {
     solverSettings,
     onUpdateSolver,
     cudaStatus,
+    cudaAutoRetry,
+    onToggleCudaAutoRetry,
+    browserModelStatus,
+    onPreloadBrowserModel,
     onTestCudaBridge,
     onDownloadCudaScript,
     downloadingModelId,
@@ -205,7 +219,9 @@ export function ControlDock(props: ControlDockProps) {
   const videoInputRef = useRef<HTMLInputElement | null>(null);
   const rigInputRef = useRef<HTMLInputElement | null>(null);
   const [showBoneMapper, setShowBoneMapper] = useState(false);
+  const [showCudaSetup, setShowCudaSetup] = useState(false);
   const [copiedCmd, setCopiedCmd] = useState(false);
+  const [copiedTunnel, setCopiedTunnel] = useState(false);
   const [confirmPurge, setConfirmPurge] = useState(false);
 
   const duration = activeTake?.duration ?? 0;
@@ -217,17 +233,69 @@ export function ControlDock(props: ControlDockProps) {
     (solverSettings.engine === 'actionmesh-v2-cuda' ||
       (solverSettings.engine === 'google-gnm' && solverSettings.modelTier === 'cuda-full'));
 
+  const selectedBrowserTier: 'lite' | 'full' | 'heavy' =
+    solverSettings.modelTier === 'cuda-full' ? 'heavy' : solverSettings.modelTier;
+
+  const formatTierShort = (t: 'lite' | 'full' | 'heavy') =>
+    t === 'lite' ? 'Lite (5 MB)' : t === 'full' ? 'Full (9 MB)' : 'Heavy (30 MB)';
+
+  const formatCheckedClock = (ts?: number | null) => {
+    if (!ts) return '';
+    return new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  };
+
+  const wantFaceModel = solverSettings.engine === 'google-gnm' && solverSettings.captureFace;
+  const isSelectedBrowserLoaded =
+    browserModelStatus.poseState === 'loaded' &&
+    browserModelStatus.loadedPoseTier === selectedBrowserTier &&
+    (!wantFaceModel || browserModelStatus.faceState === 'loaded');
+  const isBrowserLoading =
+    browserModelStatus.poseState === 'loading' || browserModelStatus.faceState === 'loading';
+  const showCudaPanel =
+    showCudaSetup ||
+    solverSettings.engine === 'actionmesh-v2-cuda' ||
+    solverSettings.modelTier === 'cuda-full' ||
+    cudaStatus.connected;
+
+  const isEmbeddedIframe = (() => {
+    try {
+      return typeof window !== 'undefined' && window.self !== window.top;
+    } catch {
+      return true;
+    }
+  })();
+  const isLoopbackEndpoint = /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/|$)/i.test(
+    solverSettings.cudaEndpoint.trim()
+  );
+  const safeAppTabHref =
+    typeof window !== 'undefined' &&
+    (window.location.protocol === 'https:' || window.location.protocol === 'http:')
+      ? window.location.href
+      : null;
+
+  const safeHealthHref = (() => {
+    try {
+      const parsed = new URL(solverSettings.cudaEndpoint.trim());
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        return `${parsed.origin}${parsed.pathname.replace(/\/+$/, '')}/health`;
+      }
+    } catch {
+      // ignore invalid URL
+    }
+    return null;
+  })();
+
   const activeTierTag = isRunningLocalCuda
     ? solverSettings.engine === 'actionmesh-v2-cuda'
       ? 'Local CUDA · ActionMesh v2'
       : 'Local CUDA · GNM v4'
     : solverSettings.modelTier === 'cuda-full'
-      ? 'Local CUDA Offline · Browser Heavy'
-      : solverSettings.modelTier === 'lite'
-        ? 'Browser · Lite'
-        : solverSettings.modelTier === 'full'
-          ? 'Browser · Full'
-          : 'Browser · Heavy';
+      ? 'CUDA Offline · Browser Heavy'
+      : isBrowserLoading
+        ? `Loading · ${selectedBrowserTier === 'lite' ? 'Lite' : selectedBrowserTier === 'full' ? 'Full' : 'Heavy'}...`
+        : isSelectedBrowserLoaded
+          ? `Loaded · ${selectedBrowserTier === 'lite' ? 'Lite' : selectedBrowserTier === 'full' ? 'Full' : 'Heavy'}`
+          : `Standby · ${selectedBrowserTier === 'lite' ? 'Lite' : selectedBrowserTier === 'full' ? 'Full' : 'Heavy'}`;
 
   return (
     <div
@@ -858,10 +926,106 @@ export function ControlDock(props: ControlDockProps) {
             </div>
           )}
 
-          {/* TAB 4: ENGINES & SOLVER (GOOGLE GNM + META ACTIONMESH V2 + CUDA BRIDGE) */}
+          {/* TAB 4: ENGINES & SOLVER (LIVE LOAD STATUS + MODEL TIER + LOCAL CUDA BRIDGE) */}
           {activeTab === 'solver' && (
             <div className="space-y-3.5">
-              {/* Dual-Engine Selection + Inline Runtime Tier Readout */}
+              {/* 1. Live Loaded Model Status Strip (focused on Body Pose + 52-Blendshape Face) */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 divide-y sm:divide-y-0 sm:divide-x divide-slate-800/80 rounded-lg border border-slate-800/80 bg-[#121721]">
+                {/* Column A: Browser Body Pose Model */}
+                <div className="px-3 py-2 flex items-center justify-between gap-2 min-w-0">
+                  <div className="min-w-0">
+                    <div className="text-[11px] text-slate-400">Body Pose Model</div>
+                    <div className="mt-0.5 flex items-center gap-1.5 text-xs font-medium min-w-0">
+                      {browserModelStatus.poseState === 'loading' ? (
+                        <>
+                          <Loader2 className="w-3.5 h-3.5 text-cyan-400 animate-spin shrink-0" />
+                          <span className="text-cyan-300 truncate">
+                            Loading {formatTierShort(browserModelStatus.loadingPoseTier || selectedBrowserTier)}...
+                          </span>
+                        </>
+                      ) : browserModelStatus.poseState === 'error' ? (
+                        <>
+                          <AlertCircle className="w-3.5 h-3.5 text-red-400 shrink-0" />
+                          <span className="text-red-300 truncate">Load failed</span>
+                        </>
+                      ) : browserModelStatus.poseState === 'loaded' && browserModelStatus.loadedPoseTier ? (
+                        <>
+                          <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                          <span className="text-emerald-300 truncate">
+                            {formatTierShort(browserModelStatus.loadedPoseTier)} · {browserModelStatus.delegate || 'GPU'}
+                          </span>
+                        </>
+                      ) : (
+                        <>
+                          <CircleDashed className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                          <span className="text-slate-300 truncate">
+                            Not loaded · {formatTierShort(selectedBrowserTier)}
+                          </span>
+                        </>
+                      )}
+                    </div>
+                  </div>
+
+                  {!isRunningLocalCuda && !isSelectedBrowserLoaded && (
+                    <button
+                      type="button"
+                      disabled={isBrowserLoading}
+                      onClick={onPreloadBrowserModel}
+                      className="rounded-md border border-cyan-500/40 bg-cyan-500/10 px-2.5 py-1 text-[11px] font-medium text-cyan-200 hover:bg-cyan-500/20 disabled:opacity-45 transition-colors whitespace-nowrap shrink-0"
+                    >
+                      {browserModelStatus.poseState === 'loaded' &&
+                      browserModelStatus.loadedPoseTier !== selectedBrowserTier
+                        ? 'Switch'
+                        : 'Load'}
+                    </button>
+                  )}
+                </div>
+
+                {/* Column B: 52-Blendshape Face Model */}
+                <div className="px-3 py-2 flex items-center justify-between gap-2 min-w-0">
+                  <div className="min-w-0">
+                    <div className="text-[11px] text-slate-400">Face Model (52 Blendshapes)</div>
+                    <div className="mt-0.5 flex items-center gap-1.5 text-xs font-medium min-w-0">
+                      {!wantFaceModel ? (
+                        <>
+                          <CircleDashed className="w-3.5 h-3.5 text-slate-600 shrink-0" />
+                          <span className="text-slate-500 truncate">Off</span>
+                        </>
+                      ) : browserModelStatus.faceState === 'loading' ? (
+                        <>
+                          <Loader2 className="w-3.5 h-3.5 text-cyan-400 animate-spin shrink-0" />
+                          <span className="text-cyan-300 truncate">Loading Face...</span>
+                        </>
+                      ) : browserModelStatus.faceState === 'loaded' ? (
+                        <>
+                          <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                          <span className="text-emerald-300 truncate">Loaded · Ready</span>
+                        </>
+                      ) : browserModelStatus.faceState === 'error' ? (
+                        <>
+                          <AlertCircle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                          <span className="text-amber-300 truncate">Unavailable</span>
+                        </>
+                      ) : (
+                        <>
+                          <CircleDashed className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                          <span className="text-slate-300 truncate">Standby (on capture)</span>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {/* Live loading detail line when browser model weights are actively downloading/initializing */}
+              {isBrowserLoading && browserModelStatus.statusMessage && (
+                <div className="flex items-center gap-2 text-xs text-cyan-300">
+                  <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                  <span className="truncate">{browserModelStatus.statusMessage}</span>
+                </div>
+              )}
+
+              {/* 2. Engine & Weight Tier Selection */}
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div className="studio-scroll flex items-center gap-1 rounded-lg bg-[#151a23] p-1 overflow-x-auto max-w-full">
                   <button
@@ -904,40 +1068,34 @@ export function ControlDock(props: ControlDockProps) {
                   </button>
                 </div>
 
-                <div className="flex flex-wrap items-center gap-2 text-xs text-slate-400">
-                  <span
-                    className={`font-mono-tabular font-medium ${
-                      isRunningLocalCuda
-                        ? 'text-emerald-400'
-                        : solverSettings.modelTier === 'cuda-full'
-                          ? 'text-amber-400'
-                          : 'text-cyan-300'
-                    }`}
-                  >
-                    {activeTierTag}
-                  </span>
-                  <span aria-hidden="true">·</span>
-                  <span className="truncate max-w-[200px]">{gpuCaps.rendererName}</span>
+                <div className="flex items-center gap-2 text-xs text-slate-400 min-w-0">
+                  <span className="truncate max-w-[220px]">{gpuCaps.rendererName}</span>
                 </div>
               </div>
 
-              {/* Lite -> Heavy Model Weight Tier Selector */}
+              {/* Weight Tier Selector + Local CUDA Toggle */}
               <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-800/80 pt-3">
                 <div className="flex flex-wrap items-center gap-2">
-                  <span className="text-xs text-slate-400 whitespace-nowrap">Model Tier</span>
+                  <span className="text-xs text-slate-400 whitespace-nowrap">Weight Tier</span>
                   <div className="studio-scroll flex items-center gap-1 rounded-lg bg-[#151a23] p-1 overflow-x-auto max-w-full">
                     {(
                       [
-                        { id: 'lite', label: 'Lite', hint: '5 MB · Fast', allowOnActionMesh: false },
-                        { id: 'full', label: 'Full', hint: '9 MB · Balanced', allowOnActionMesh: false },
-                        { id: 'heavy', label: 'Heavy', hint: '30 MB · Max Browser', allowOnActionMesh: false },
-                        { id: 'cuda-full', label: 'Full Neural (CUDA)', hint: 'Local GPU', allowOnActionMesh: true },
+                        { id: 'lite', label: 'Lite', hint: '5 MB', allowOnActionMesh: false },
+                        { id: 'full', label: 'Full', hint: '9 MB', allowOnActionMesh: false },
+                        { id: 'heavy', label: 'Heavy', hint: '30 MB · Best', allowOnActionMesh: false },
+                        { id: 'cuda-full', label: 'Local CUDA', hint: 'Optional', allowOnActionMesh: true },
                       ] as const
                     ).map((tier) => {
                       const disabled =
                         (solverSettings.engine === 'browser-gpu' && tier.id === 'cuda-full') ||
                         (solverSettings.engine === 'actionmesh-v2-cuda' && !tier.allowOnActionMesh);
                       const selected = solverSettings.modelTier === tier.id;
+                      const isThisBrowserTierHot =
+                        tier.id !== 'cuda-full' &&
+                        browserModelStatus.poseState === 'loaded' &&
+                        browserModelStatus.loadedPoseTier === tier.id;
+                      const isThisCudaHot = tier.id === 'cuda-full' && cudaStatus.connected;
+
                       return (
                         <button
                           key={tier.id}
@@ -952,6 +1110,9 @@ export function ControlDock(props: ControlDockProps) {
                               : 'text-slate-400 hover:text-slate-200'
                           }`}
                         >
+                          {(isThisBrowserTierHot || isThisCudaHot) && (
+                            <Check className="w-3 h-3 text-emerald-400 shrink-0" />
+                          )}
                           <span>{tier.label}</span>
                           <span className="text-[10px] text-slate-500 font-mono-tabular hidden sm:inline">
                             {tier.hint}
@@ -962,107 +1123,266 @@ export function ControlDock(props: ControlDockProps) {
                   </div>
                 </div>
 
-                {/* Contextual Full Model Download Actions */}
-                <div className="flex flex-wrap items-center gap-2">
-                  <button
-                    type="button"
-                    disabled={downloadingModelId !== null}
-                    onClick={() => onDownloadFullModel('google-gnm-v4')}
-                    className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 disabled:opacity-50 ${
-                      cudaStatus.installedModels?.gnmV4
-                        ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
-                        : 'border-cyan-500/40 bg-cyan-500/10 text-cyan-300 hover:bg-cyan-500/20'
-                    }`}
-                  >
-                    <Download className="w-3.5 h-3.5" />
-                    <span>
-                      {downloadingModelId === 'google-gnm-v4'
-                        ? 'Downloading GNM v4...'
-                        : cudaStatus.installedModels?.gnmV4
-                          ? 'GNM v4 Installed'
-                          : 'Download Full GNM v4'}
-                    </span>
-                  </button>
-
-                  <button
-                    type="button"
-                    disabled={downloadingModelId !== null}
-                    onClick={() => onDownloadFullModel('meta-actionmesh-v2')}
-                    className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 disabled:opacity-50 ${
-                      cudaStatus.installedModels?.actionMeshV2
-                        ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
-                        : 'border-amber-500/40 bg-amber-500/10 text-amber-300 hover:bg-amber-500/20'
-                    }`}
-                  >
-                    <Download className="w-3.5 h-3.5" />
-                    <span>
-                      {downloadingModelId === 'meta-actionmesh-v2'
-                        ? 'Downloading ActionMesh v2...'
-                        : cudaStatus.installedModels?.actionMeshV2
-                          ? 'ActionMesh v2 Installed'
-                          : 'Download ActionMesh v2'}
-                    </span>
-                  </button>
-                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowCudaSetup((v) => !v)}
+                  className="text-xs font-medium text-slate-500 hover:text-amber-300 transition-colors whitespace-nowrap"
+                >
+                  {showCudaPanel && solverSettings.modelTier !== 'cuda-full' && !cudaStatus.connected
+                    ? 'Hide Optional Local Bridge'
+                    : showCudaPanel
+                      ? 'Optional Local Bridge'
+                      : 'Optional: Local Python Bridge'}
+                </button>
               </div>
 
-              {/* Dual-Engine Local NVIDIA CUDA Bridge Config (when Local CUDA tier or Meta ActionMesh v2 is active) */}
-              {(solverSettings.engine === 'actionmesh-v2-cuda' ||
-                solverSettings.modelTier === 'cuda-full' ||
-                cudaStatus.connected) && (
-                <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-800/80 pt-3">
-                  <div className="flex flex-wrap items-center gap-2 flex-1 min-w-[260px]">
-                    <label htmlFor="cuda-url" className="text-xs text-slate-400 whitespace-nowrap">
-                      Dual CUDA Bridge
-                    </label>
-                    <input
-                      id="cuda-url"
-                      type="text"
-                      value={solverSettings.cudaEndpoint}
-                      onChange={(e) => onUpdateSolver({ cudaEndpoint: e.target.value })}
-                      className="flex-1 min-w-[170px] rounded-lg border border-slate-700 bg-[#151a23] px-3 py-1.5 text-xs font-mono-tabular text-slate-100 focus:border-amber-500 focus:outline-none"
-                    />
-                    <button
-                      type="button"
-                      onClick={onTestCudaBridge}
-                      disabled={cudaStatus.checking}
-                      className="rounded-lg border border-slate-700 bg-[#19202d] px-3 py-1.5 text-xs font-medium text-slate-200 hover:text-white disabled:opacity-50 whitespace-nowrap shrink-0"
-                    >
-                      {cudaStatus.checking ? 'Checking...' : 'Test Connection'}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={onDownloadCudaScript}
-                      className="flex items-center gap-1.5 rounded-lg border border-slate-700 bg-[#151a23] px-3 py-1.5 text-xs font-medium text-slate-200 hover:text-white whitespace-nowrap shrink-0"
-                    >
-                      <Download className="w-3.5 h-3.5" />
-                      <span>Bridge Script</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        navigator.clipboard?.writeText('python actionrig_dual_bridge.py').catch(() => {});
-                        setCopiedCmd(true);
-                        window.setTimeout(() => setCopiedCmd(false), 2000);
-                      }}
-                      className="flex items-center gap-1.5 rounded-lg border border-slate-700 bg-[#151a23] px-3 py-1.5 text-xs font-medium text-slate-300 hover:text-white whitespace-nowrap shrink-0"
-                    >
-                      {copiedCmd ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
-                      <span>{copiedCmd ? 'Copied Command' : 'Copy Run Command'}</span>
-                    </button>
+              {/* 3. Local NVIDIA CUDA Connection & Full Offline Weights */}
+              {showCudaPanel && (
+                <div className="space-y-2.5 border-t border-slate-800/80 pt-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2 flex-1 min-w-[260px]">
+                      <label htmlFor="cuda-url" className="text-xs text-slate-400 whitespace-nowrap">
+                        Bridge URL
+                      </label>
+                      <input
+                        id="cuda-url"
+                        type="text"
+                        value={solverSettings.cudaEndpoint}
+                        placeholder="http://127.0.0.1:8765 or https://...trycloudflare.com"
+                        onChange={(e) => onUpdateSolver({ cudaEndpoint: e.target.value })}
+                        className="flex-1 min-w-[165px] rounded-lg border border-slate-700 bg-[#151a23] px-3 py-1.5 text-xs font-mono-tabular text-slate-100 placeholder:text-slate-500 focus:border-amber-500 focus:outline-none"
+                      />
+                      <button
+                        type="button"
+                        onClick={onTestCudaBridge}
+                        disabled={cudaStatus.checking}
+                        className="flex items-center gap-1.5 rounded-lg bg-amber-500/90 hover:bg-amber-400 px-3 py-1.5 text-xs font-semibold text-slate-950 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0"
+                      >
+                        {cudaStatus.checking ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <RefreshCw className="w-3.5 h-3.5" />
+                        )}
+                        <span>{cudaStatus.checking ? 'Testing...' : 'Test Connection'}</span>
+                      </button>
+                      {!cudaStatus.connected && (
+                        <button
+                          type="button"
+                          onClick={onToggleCudaAutoRetry}
+                          className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                            cudaAutoRetry
+                              ? 'border-amber-500/50 bg-amber-500/15 text-amber-200'
+                              : 'border-slate-700 bg-[#151a23] text-slate-300 hover:border-slate-500 hover:text-white'
+                          }`}
+                        >
+                          {cudaAutoRetry && <Loader2 className="w-3 h-3 animate-spin" />}
+                          <span>{cudaAutoRetry ? 'Watching...' : 'Auto-Connect'}</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={onDownloadCudaScript}
+                        className="flex items-center gap-1.5 rounded-lg border border-slate-700 bg-[#151a23] px-2.5 py-1.5 text-xs font-medium text-slate-200 hover:border-slate-500 hover:text-white whitespace-nowrap shrink-0"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        <span>Bridge Script</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          navigator.clipboard?.writeText('python actionrig_dual_bridge.py').catch(() => {});
+                          setCopiedCmd(true);
+                          window.setTimeout(() => setCopiedCmd(false), 2000);
+                        }}
+                        className="flex items-center gap-1.5 rounded-lg border border-slate-700 bg-[#151a23] px-2.5 py-1.5 text-xs font-medium text-slate-300 hover:text-white whitespace-nowrap shrink-0"
+                      >
+                        {copiedCmd ? (
+                          <Check className="w-3.5 h-3.5 text-emerald-400" />
+                        ) : (
+                          <Copy className="w-3.5 h-3.5" />
+                        )}
+                        <span>{copiedCmd ? 'Copied' : 'Copy Run Cmd'}</span>
+                      </button>
+                    </div>
                   </div>
-                  <div className="text-xs w-full">
-                    {cudaStatus.connected ? (
-                      <span className="text-emerald-400">
-                        Connected to {cudaStatus.gpuName}
-                        {cudaStatus.vramGb ? ` (${cudaStatus.vramGb} GB VRAM)` : ''} — {cudaStatus.modelLoaded}
-                      </span>
-                    ) : (
-                      <span className="text-slate-400">
-                        {cudaStatus.error ||
-                          'Click "Download Full GNM v4" or "Download ActionMesh v2" above to get the self-installing local model downloader & CUDA bridge, then run it on your NVIDIA GPU.'}
-                      </span>
+
+                  {/* Unmistakable Connection Test Result Bar + Contextual 3-Step Setup Checklist */}
+                  <div
+                    role="status"
+                    aria-live="polite"
+                    className={`rounded-lg border px-3 py-2 text-xs space-y-2 ${
+                      cudaStatus.checking
+                        ? 'border-amber-500/30 bg-amber-500/5 text-amber-200'
+                        : cudaStatus.connected
+                          ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-200'
+                          : cudaStatus.lastCheckedAt
+                            ? 'border-amber-500/30 bg-amber-500/10 text-amber-200'
+                            : 'border-slate-800 bg-[#121721] text-slate-400'
+                    }`}
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 min-w-0 flex-1">
+                        {cudaStatus.checking ? (
+                          <>
+                            <Loader2 className="w-3.5 h-3.5 text-amber-400 animate-spin shrink-0" />
+                            <span className="truncate">
+                              Contacting <span className="font-mono-tabular">{solverSettings.cudaEndpoint}</span>...
+                            </span>
+                          </>
+                        ) : cudaStatus.connected ? (
+                          <>
+                            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                            <span className="truncate">
+                              Connected to <strong className="font-medium text-white">{cudaStatus.gpuName}</strong>
+                              {cudaStatus.vramGb ? ` (${cudaStatus.vramGb} GB VRAM)` : ''} · {cudaStatus.modelLoaded}
+                            </span>
+                          </>
+                        ) : cudaStatus.lastCheckedAt ? (
+                          <>
+                            <AlertCircle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                            <span className="truncate">
+                              {cudaStatus.error || `Not reachable at ${solverSettings.cudaEndpoint}`}
+                            </span>
+                          </>
+                        ) : (
+                          <>
+                            <CircleDashed className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                            <span className="truncate">
+                              Local CUDA bridge offline — follow the 3 steps below to connect your NVIDIA GPU.
+                            </span>
+                          </>
+                        )}
+                      </div>
+
+                      {cudaStatus.lastCheckedAt && !cudaStatus.checking && (
+                        <span className="font-mono-tabular text-[11px] opacity-80 whitespace-nowrap shrink-0">
+                          {cudaStatus.connected && cudaStatus.latencyMs
+                            ? `${cudaStatus.latencyMs} ms · `
+                            : ''}
+                          Checked {formatCheckedClock(cudaStatus.lastCheckedAt)}
+                        </span>
+                      )}
+                    </div>
+
+                    {!cudaStatus.connected && (
+                      <div className="border-t border-slate-800/70 pt-2 space-y-1.5 text-[11px] text-slate-300">
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                          <div className="flex items-start gap-1.5">
+                            <span className="font-mono-tabular text-amber-400 shrink-0">1.</span>
+                            <span>
+                              Save <span className="font-mono-tabular text-slate-100">actionrig_dual_bridge.py</span> to a folder.
+                            </span>
+                          </div>
+                          <div className="flex items-start gap-1.5">
+                            <span className="font-mono-tabular text-amber-400 shrink-0">2.</span>
+                            <span>
+                              Run <span className="font-mono-tabular text-slate-100">python actionrig_dual_bridge.py</span> and wait for <span className="font-mono-tabular text-slate-100">:8765</span>.
+                            </span>
+                          </div>
+                          <div className="flex items-start gap-1.5">
+                            <span className="font-mono-tabular text-amber-400 shrink-0">3.</span>
+                            <span>
+                              Leave that terminal open and click <strong className="font-medium text-white">Test Connection</strong> or <strong className="font-medium text-white">Auto-Connect</strong>.
+                            </span>
+                          </div>
+                        </div>
+                        <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5 text-[10px]">
+                          <span className="text-slate-400">
+                            {isEmbeddedIframe && isLoopbackEndpoint
+                              ? 'Chrome blocks http://127.0.0.1 inside HTTPS pages (often with no Allow popup). Easiest fix: run a free HTTPS tunnel in a second terminal and paste its https:// URL above.'
+                              : 'Chrome blocking localhost with no popup? Run a free HTTPS tunnel and paste its https:// URL above, or allow Insecure content in Chrome Site settings.'}
+                          </span>
+                          <div className="flex items-center gap-2 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                navigator.clipboard
+                                  ?.writeText('cloudflared tunnel --url http://127.0.0.1:8765')
+                                  .catch(() => {});
+                                setCopiedTunnel(true);
+                                window.setTimeout(() => setCopiedTunnel(false), 2000);
+                              }}
+                              className="inline-flex items-center gap-1 rounded-md bg-amber-500/90 hover:bg-amber-400 px-2.5 py-1 text-[10px] font-semibold text-slate-950 transition-colors whitespace-nowrap"
+                            >
+                              {copiedTunnel ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                              <span>{copiedTunnel ? 'Copied Tunnel Cmd' : 'Copy HTTPS Tunnel Cmd'}</span>
+                            </button>
+                            {safeHealthHref && (
+                              <a
+                                href={safeHealthHref}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="inline-flex items-center gap-1 font-medium text-cyan-300 hover:text-cyan-200 underline underline-offset-2 text-[10px] whitespace-nowrap"
+                              >
+                                <span>Check /health</span>
+                                <ExternalLink className="w-3 h-3" />
+                              </a>
+                            )}
+                          </div>
+                        </div>
+                        {isEmbeddedIframe && safeAppTabHref && (
+                          <div className="text-[10px] text-slate-500">
+                            Want to try standalone Chrome instead? Use the Share link / open in a new tab, click the tune icon left of the address bar → <span className="text-slate-300">Site settings</span> → set <span className="text-slate-300">Insecure content</span> to <span className="text-slate-300">Allow</span>.
+                          </div>
+                        )}
+                      </div>
                     )}
+                  </div>
+
+                  {/* Full Local Weight Installers (kept contextually inside Local CUDA section) */}
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <span className="text-slate-400">
+                      Full local weights (runs on CUDA bridge):
+                    </span>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={downloadingModelId !== null}
+                        onClick={() => onDownloadFullModel('google-gnm-v4')}
+                        className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 disabled:opacity-50 ${
+                          cudaStatus.installedModels?.gnmV4
+                            ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
+                            : 'border-cyan-500/40 bg-cyan-500/10 text-cyan-300 hover:bg-cyan-500/20'
+                        }`}
+                      >
+                        {cudaStatus.installedModels?.gnmV4 ? (
+                          <CheckCircle2 className="w-3.5 h-3.5" />
+                        ) : (
+                          <Download className="w-3.5 h-3.5" />
+                        )}
+                        <span>
+                          {downloadingModelId === 'google-gnm-v4'
+                            ? 'Downloading GNM v4...'
+                            : cudaStatus.installedModels?.gnmV4
+                              ? 'GNM v4 Installed'
+                              : 'Download Full GNM v4'}
+                        </span>
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={downloadingModelId !== null}
+                        onClick={() => onDownloadFullModel('meta-actionmesh-v2')}
+                        className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 disabled:opacity-50 ${
+                          cudaStatus.installedModels?.actionMeshV2
+                            ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
+                            : 'border-amber-500/40 bg-amber-500/10 text-amber-300 hover:bg-amber-500/20'
+                        }`}
+                      >
+                        {cudaStatus.installedModels?.actionMeshV2 ? (
+                          <CheckCircle2 className="w-3.5 h-3.5" />
+                        ) : (
+                          <Download className="w-3.5 h-3.5" />
+                        )}
+                        <span>
+                          {downloadingModelId === 'meta-actionmesh-v2'
+                            ? 'Downloading ActionMesh v2...'
+                            : cudaStatus.installedModels?.actionMeshV2
+                              ? 'ActionMesh v2 Installed'
+                              : 'Download ActionMesh v2'}
+                        </span>
+                      </button>
+                    </div>
                   </div>
                 </div>
               )}

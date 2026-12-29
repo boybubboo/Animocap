@@ -75,6 +75,24 @@ export interface MotionFrame {
   headRotation?: [number, number, number];
 }
 
+export interface ActorLimbRatios {
+  shoulderWidth: number;
+  hipWidth: number;
+  upperArm: number;
+  forearm: number;
+  thigh: number;
+  shin: number;
+}
+
+export interface ReferenceScreenHip {
+  x: number;
+  y: number;
+  torsoHeight: number;
+  aspect?: number;
+  floorY?: number;
+  actorLimbRatios?: ActorLimbRatios;
+}
+
 export interface MotionTake {
   id: string;
   assetId?: string;
@@ -89,8 +107,8 @@ export interface MotionTake {
   createdAt: number;
   videoUrl?: string;
   videoBlob?: Blob;
-  // Baseline screen-space calibration computed from clear standing frames (including 2D floor line)
-  referenceScreenHip?: { x: number; y: number; torsoHeight: number; aspect?: number; floorY?: number };
+  // Baseline screen-space calibration & auto-measured actor limb proportions
+  referenceScreenHip?: ReferenceScreenHip;
 }
 
 export interface UploadedAssetMeta {
@@ -191,6 +209,15 @@ export interface SolverSettings {
   previewRestPose: boolean; // Hold rig in calibrated rest pose + bone offsets for live sculpting
 }
 
+export interface RigDiagnostics {
+  facingCorrected180: boolean;
+  hipsParentWorldScale: number;
+  armatureScaleDetected: boolean;
+  bindElbowPlaneDetected: boolean;
+  unmappedCoreBones: string[];
+  notes: string[];
+}
+
 export interface RigInfo {
   id: string;
   name: string;
@@ -204,9 +231,20 @@ export interface RigInfo {
   boneNames: string[];
   morphTargetCount: number;
   hasFacialMorphs: boolean;
+  diagnostics?: RigDiagnostics;
 }
 
 export type CameraPreset = 'front' | 'three-quarter' | 'side' | 'upper-body' | 'face';
+
+export interface BrowserModelRuntimeStatus {
+  poseState: 'idle' | 'loading' | 'loaded' | 'error';
+  loadedPoseTier: 'lite' | 'full' | 'heavy' | null;
+  loadingPoseTier: 'lite' | 'full' | 'heavy' | null;
+  delegate: 'GPU' | 'CPU' | null;
+  faceState: 'idle' | 'loading' | 'loaded' | 'error';
+  statusMessage: string | null;
+  error: string | null;
+}
 
 export interface CudaServerStatus {
   connected: boolean;
@@ -220,4 +258,6 @@ export interface CudaServerStatus {
     actionMeshV2: boolean;
   };
   error: string | null;
+  lastCheckedAt?: number | null;
+  latencyMs?: number | null;
 }

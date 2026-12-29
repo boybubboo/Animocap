@@ -6,6 +6,8 @@ import type {
   FaceBlendshapes,
   MotionFrame,
   PoseLandmark3D,
+  ReferenceScreenHip,
+  RigDiagnostics,
   RigInfo,
   SolverSettings,
   StillPoseCalibration,
@@ -260,6 +262,9 @@ const _vArmIndex = new THREE.Vector3();
 const _vArmPinky = new THREE.Vector3();
 const _vArmRel = new THREE.Vector3();
 const _vArmDelta = new THREE.Vector3();
+const _vScaleTmp = new THREE.Vector3();
+const _vHingeAxis = new THREE.Vector3();
+const _vHingeFwd = new THREE.Vector3();
 const _qArmFwd = new THREE.Quaternion();
 const _qUpperOff = new THREE.Quaternion();
 const _qUpperWorld = new THREE.Quaternion();
@@ -304,6 +309,8 @@ interface HandPinState {
   prevScrY: number;
   hasPrevScr: boolean;
   palmConf: number;
+  prevChestFwd: number;
+  hasPrevChestFwd: boolean;
 }
 
 // Non-foot anatomical clearances (meters) for kneeling, handstands, and horizontal floorwork
@@ -360,6 +367,9 @@ export class HumanoidRetargetSolver {
   public detectedStandard = 'Standard Humanoid';
   public rootRestHipHeight = 0.96;
   public rootScale = 1.0;
+  public hipsParentWorldScale = 1.0;
+  public facingCorrected180 = false;
+  public bindElbowPlaneDetected = false;
 
   private landmarkFilters: OneEuroVec3[] = Array.from({ length: 33 }, () => new OneEuroVec3());
   private filteredPoints: THREE.Vector3[] = Array.from({ length: 33 }, () => new THREE.Vector3());
@@ -405,6 +415,8 @@ export class HumanoidRetargetSolver {
     prevScrY: 0,
     hasPrevScr: false,
     palmConf: 0,
+    prevChestFwd: 0.12,
+    hasPrevChestFwd: false,
   };
   private rightHandPin: HandPinState = {
     locked: false,
@@ -414,6 +426,8 @@ export class HumanoidRetargetSolver {
     prevScrY: 0,
     hasPrevScr: false,
     palmConf: 0,
+    prevChestFwd: 0.12,
+    hasPrevChestFwd: false,
   };
 
   // Back-to-camera facing hysteresis & stillness stabilizer memory
@@ -425,6 +439,7 @@ export class HumanoidRetargetSolver {
   private hasPrevMidShoulder = false;
 
   private smoothedQuats: Partial<Record<CanonicalBoneId, THREE.Quaternion>> = {};
+  private prevTwistAngles: Partial<Record<CanonicalBoneId, number>> = {};
   private activeBoneOffsets: Partial<Record<CanonicalBoneId, BoneOffsetConfig>> = {};
 
   // Universal facial morph targets (GLB/FBX ARKit/OpenXR/RPM/CC4) + Built-in StudioFaceRig parts
@@ -632,11 +647,39 @@ export class HumanoidRetargetSolver {
       }
 
       // Compute canonical anatomical rest-pose secondary pole axis (strictly orthogonal to restWorldDir)
+      // Uses actual bind-pose pre-bent elbow plane when present on custom rigs!
       const restWorldPole = new THREE.Vector3(0, 0, 1);
       if (id === 'leftUpperArm' || id === 'rightUpperArm') {
-        restWorldPole.crossVectors(restWorldDir, _worldForward);
-        if (restWorldPole.lengthSq() < 1e-4) restWorldPole.set(0, -1, 0);
-        restWorldPole.normalize();
+        let usedBindBend = false;
+        const lowerId: CanonicalBoneId = id === 'leftUpperArm' ? 'leftLowerArm' : 'rightLowerArm';
+        const handId: CanonicalBoneId = id === 'leftUpperArm' ? 'leftHand' : 'rightHand';
+        const lowerBone = findBone(lowerId);
+        const handBone = findBone(handId);
+        if (lowerBone && handBone) {
+          const pElbow = new THREE.Vector3();
+          const pWrist = new THREE.Vector3();
+          lowerBone.getWorldPosition(pElbow);
+          handBone.getWorldPosition(pWrist);
+          const foreDir = pWrist.sub(pElbow);
+          if (foreDir.lengthSq() > 1e-6) {
+            foreDir.normalize();
+            const bendCross = new THREE.Vector3().crossVectors(restWorldDir, foreDir);
+            // Only trust bind-pose elbow plane when bind arms have a clear natural forward bend (> ~6°)
+            if (bendCross.length() > 0.1) {
+              const canonPole = new THREE.Vector3().crossVectors(restWorldDir, _worldForward);
+              if (canonPole.lengthSq() > 1e-4 && bendCross.dot(canonPole) > 0) {
+                restWorldPole.copy(bendCross).normalize();
+                usedBindBend = true;
+                this.bindElbowPlaneDetected = true;
+              }
+            }
+          }
+        }
+        if (!usedBindBend) {
+          restWorldPole.crossVectors(restWorldDir, _worldForward);
+          if (restWorldPole.lengthSq() < 1e-4) restWorldPole.set(0, -1, 0);
+          restWorldPole.normalize();
+        }
       } else if (id === 'leftLowerArm' || id === 'rightLowerArm' || id === 'leftHand' || id === 'rightHand') {
         restWorldPole.copy(_worldForward);
       } else if (id === 'leftUpperLeg' || id === 'rightUpperLeg' || id === 'leftLowerLeg' || id === 'rightLowerLeg') {
@@ -682,6 +725,14 @@ export class HumanoidRetargetSolver {
     if (hipsCal) {
       this.rootRestHipHeight = hipsCal.restWorldPos.y;
       this.prevPelvisY = hipsCal.restLocalPos.y;
+      // Measure TRUE world scale of hips' immediate parent (handles Blender/Mixamo FBX 0.01 Armature nodes!)
+      if (hipsCal.bone.parent) {
+        hipsCal.bone.parent.getWorldScale(_vScaleTmp);
+        const avgScale = (Math.abs(_vScaleTmp.x) + Math.abs(_vScaleTmp.y) + Math.abs(_vScaleTmp.z)) / 3;
+        this.hipsParentWorldScale = avgScale > 1e-5 ? avgScale : this.rootScale;
+      } else {
+        this.hipsParentWorldScale = this.rootScale;
+      }
     }
 
     // Calibrate exact rig ankle-to-floor sole clearance from rest pose (0.08m for Studio Mannequin, exact for custom GLB/FBX)
@@ -691,6 +742,26 @@ export class HumanoidRetargetSolver {
     this.rightSoleHeight = rFootCal ? THREE.MathUtils.clamp(rFootCal.restWorldPos.y, 0.025, 0.22) : 0.08;
 
     this.resetFilters();
+  }
+
+  /**
+   * Detects if a newly loaded GLB/FBX character was exported facing -Z instead of +Z
+   * (in +Z forward Three.js space, actor's Left side sits at +X and actor's Right side sits at -X).
+   */
+  public isBindFacingBackwards(): boolean {
+    const lArm = this.calibrated.leftUpperArm;
+    const rArm = this.calibrated.rightUpperArm;
+    if (lArm && rArm) {
+      const dx = lArm.restWorldPos.x - rArm.restWorldPos.x;
+      if (Math.abs(dx) > 0.05) return dx < 0;
+    }
+    const lLeg = this.calibrated.leftUpperLeg;
+    const rLeg = this.calibrated.rightUpperLeg;
+    if (lLeg && rLeg) {
+      const dx = lLeg.restWorldPos.x - rLeg.restWorldPos.x;
+      if (Math.abs(dx) > 0.04) return dx < 0;
+    }
+    return false;
   }
 
   public resetToRestPose() {
@@ -749,16 +820,21 @@ export class HumanoidRetargetSolver {
     this.leftHandPin.lockWeight = 0;
     this.leftHandPin.hasPrevScr = false;
     this.leftHandPin.palmConf = 0;
+    this.leftHandPin.prevChestFwd = 0.12;
+    this.leftHandPin.hasPrevChestFwd = false;
     this.rightHandPin.locked = false;
     this.rightHandPin.lockWeight = 0;
     this.rightHandPin.hasPrevScr = false;
     this.rightHandPin.palmConf = 0;
+    this.rightHandPin.prevChestFwd = 0.12;
+    this.rightHandPin.hasPrevChestFwd = false;
     this.hasStableFacing = false;
     this.stableFacingSign = 1;
     this.facingFlipHoldSec = 0;
     this.prevFacingVec.set(0, 0, 1);
     this.hasPrevMidShoulder = false;
     this.smoothedQuats = {};
+    this.prevTwistAngles = {};
     this.smoothedFace = {};
   }
 
@@ -769,6 +845,45 @@ export class HumanoidRetargetSolver {
       if ((obj as THREE.Mesh).isMesh) meshCount++;
       if ((obj as THREE.SkinnedMesh).isSkinnedMesh) hasSkinning = true;
     });
+
+    const coreBones: Array<{ id: CanonicalBoneId; label: string }> = [
+      { id: 'hips', label: 'Hips' },
+      { id: 'spine', label: 'Spine' },
+      { id: 'chest', label: 'Chest' },
+      { id: 'head', label: 'Head' },
+      { id: 'leftUpperArm', label: 'L Arm' },
+      { id: 'leftLowerArm', label: 'L Forearm' },
+      { id: 'rightUpperArm', label: 'R Arm' },
+      { id: 'rightLowerArm', label: 'R Forearm' },
+      { id: 'leftUpperLeg', label: 'L Thigh' },
+      { id: 'leftLowerLeg', label: 'L Shin' },
+      { id: 'rightUpperLeg', label: 'R Thigh' },
+      { id: 'rightLowerLeg', label: 'R Shin' },
+    ];
+    const unmappedCoreBones = coreBones.filter((b) => !this.calibrated[b.id]).map((b) => b.label);
+    const armatureScaleDetected =
+      format !== 'procedural' &&
+      this.rootScale > 1e-4 &&
+      Math.abs(this.hipsParentWorldScale / this.rootScale - 1) > 0.12;
+
+    const notes: string[] = [];
+    if (this.facingCorrected180) notes.push('Auto-rotated 180° to face +Z camera');
+    if (armatureScaleDetected) {
+      notes.push(`Normalized internal Armature scale (${this.hipsParentWorldScale.toFixed(3)}×)`);
+    }
+    if (this.bindElbowPlaneDetected) notes.push('Calibrated bind-pose elbow plane');
+    if (unmappedCoreBones.length > 0) {
+      notes.push(`Unmapped: ${unmappedCoreBones.slice(0, 4).join(', ')}`);
+    }
+
+    const diagnostics: RigDiagnostics = {
+      facingCorrected180: this.facingCorrected180,
+      hipsParentWorldScale: this.hipsParentWorldScale,
+      armatureScaleDetected,
+      bindElbowPlaneDetected: this.bindElbowPlaneDetected,
+      unmappedCoreBones,
+      notes,
+    };
 
     return {
       id,
@@ -783,6 +898,7 @@ export class HumanoidRetargetSolver {
       boneNames: this.allBones.map((b) => b.name),
       morphTargetCount: this.morphBindings.size,
       hasFacialMorphs: this.morphBindings.size > 0 || this.studioFace !== null,
+      diagnostics,
     };
   }
 
@@ -1159,18 +1275,18 @@ export class HumanoidRetargetSolver {
 
     const hipsCal = this.calibrated.hips;
     if (hipsCal) {
-      const invScale = this.rootScale > 0 ? 1 / this.rootScale : 1;
+      const invScale = this.hipsParentWorldScale > 1e-5 ? 1 / this.hipsParentWorldScale : 1;
       hipsCal.bone.position.y = hipsCal.restLocalPos.y + floorShiftM * invScale;
       hipsCal.bone.updateMatrixWorld(true);
     }
   }
 
   /**
-   * High-accuracy pose solver supporting:
+   * Retargeting Engine v2 Pose Solver:
    *  1) Direct 6-DoF Meta ActionMesh v2 / SMPL-X / Google GNM per-joint quaternions & root position
-   *  2) Anatomically Clamped Swing-Twist Limb Solving (eliminates elbow/forearm 180° inversion & crossover)
-   *  3) Full 3D Orientation Support (upright, crouching, rolling, handstands, horizontal floorwork)
-   *  4) 2D-Locked 3D Skeleton Fusion + Still-Pose Calibration + Per-Bone Offsets + Zero-Bounce Leg IK
+   *  2) True 1-DOF Anatomical Elbow & Knee Hinges + Continuous Unwrapped Swing-Twist (zero 140° snap cutoffs)
+   *  3) Chest-Relative Signed Cross-Body Continuity + Elliptical Torso Clearance Shield
+   *  4) Phase-Matched One-Euro Filtering + Auto-Measured Actor Limb Ratios + IK-Synced Leg Memory
    */
   public applyPoseFrame(
     frame: Pick<
@@ -1179,7 +1295,7 @@ export class HumanoidRetargetSolver {
     >,
     dt: number,
     settings: SolverSettings,
-    referenceScreenHip?: { x: number; y: number; torsoHeight: number; aspect?: number; floorY?: number }
+    referenceScreenHip?: ReferenceScreenHip
   ) {
     this.activeBoneOffsets = settings.boneOffsets || {};
 
@@ -1330,15 +1446,15 @@ export class HumanoidRetargetSolver {
     const wMidHipZ = (wLHipRaw.z + wRHipRaw.z) * 0.5;
     const depthGain = THREE.MathUtils.clamp(settings.rigStructure?.depthGain ?? 0.85, 0, 1.5);
 
-    // Anisotropic anti-jitter One-Euro filters:
-    //  - X/Y stay crisp to match the pixel-accurate 2D video silhouette
-    //  - Z (depth) uses 2.4x heavier low-pass + wider soft deadband to crush monocular depth noise
-    const xyMinCutoff = THREE.MathUtils.lerp(2.4, 0.42, settings.smoothing);
-    const xyBeta = THREE.MathUtils.lerp(0.95, 0.1, settings.smoothing);
-    const zMinCutoff = xyMinCutoff * 0.42;
-    const zBeta = xyBeta * 0.28;
-    const xyDeadband = THREE.MathUtils.lerp(0.002, 0.011, settings.smoothing);
-    const zDeadband = THREE.MathUtils.lerp(0.008, 0.032, settings.smoothing);
+    // Phase-Matched One-Euro Landmark Filtering (Retargeting Engine v2):
+    // Keeps X, Y, and Z moving in lockstep so forward arm swings & cross-body reaches never lag behind X
+    // and accidentally cut through the chest before Z catches up!
+    const xyMinCutoff = THREE.MathUtils.lerp(2.8, 0.58, settings.smoothing);
+    const xyBeta = THREE.MathUtils.lerp(1.15, 0.18, settings.smoothing);
+    const zMinCutoff = xyMinCutoff * 0.88;
+    const zBeta = xyBeta * 0.85;
+    const xyDeadband = THREE.MathUtils.lerp(0.001, 0.0055, settings.smoothing);
+    const zDeadband = THREE.MathUtils.lerp(0.003, 0.013, settings.smoothing);
 
     for (let i = 0; i < 33; i++) {
       const srcIdx = flipCompensate ? LR_SWAP_INDEX[i] : i;
@@ -1354,8 +1470,8 @@ export class HumanoidRetargetSolver {
         const vis2d = sLm.visibility ?? 1;
         const x2d = (sLm.x - sMidHipX) * screenAspect * metersPerScreenUnit * mirrorSign;
         const y2d = -(sLm.y - sMidHipY) * metersPerScreenUnit;
-        // Trust pixel-accurate 2D landmarks strongly whenever visible (92% 2D / 8% 3D)
-        const w2d = THREE.MathUtils.smoothstep(vis2d, 0.18, 0.52) * 0.92;
+        // Trust pixel-accurate 2D landmarks strongly whenever visible (90% 2D / 10% 3D)
+        const w2d = THREE.MathUtils.smoothstep(vis2d, 0.18, 0.52) * 0.9;
         rx = THREE.MathUtils.lerp(wx, x2d, w2d);
         ry = THREE.MathUtils.lerp(wy, y2d, w2d);
       }
@@ -1363,7 +1479,7 @@ export class HumanoidRetargetSolver {
       this.rawPoints[i].set(rx, ry, wz);
       const isFingerOrFootTip = (i >= 17 && i <= 22) || (i >= 29 && i <= 32);
       if (dt > 0 && settings.smoothing > 0.01) {
-        const mult = isFingerOrFootTip ? 0.65 : 1.0;
+        const mult = isFingerOrFootTip ? 0.72 : 1.0;
         this.landmarkFilters[i].filterAnisotropic(
           this.rawPoints[i],
           this.filteredPoints[i],
@@ -1382,10 +1498,16 @@ export class HumanoidRetargetSolver {
 
     const p = this.filteredPoints;
 
-    // 0c. Kinematic Bone-Length Z-Consistency & Frontal Yaw Guard (when 2D-locked)
-    // Eliminates monocular Z depth spikes that otherwise twist pelvis, chest, arms & knees wildly!
+    // 0c. Auto-Proportioned Kinematic Bone-Length Z-Consistency (uses real measured actor limb ratios!)
     if (isTrueScreen2D) {
-      // Guard Pelvis & Shoulder lateral Z against frontal width (kills standing yaw tremor while keeping 360° spins!)
+      const ratios = referenceScreenHip?.actorLimbRatios;
+      const refHipW = ratios?.hipWidth ?? 0.23;
+      const refShW = ratios?.shoulderWidth ?? 0.36;
+      const refUArm = ratios?.upperArm ?? 0.29;
+      const refFArm = ratios?.forearm ?? 0.26;
+      const refThigh = ratios?.thigh ?? 0.43;
+      const refShin = ratios?.shin ?? 0.41;
+
       const clampPairZ = (idxA: number, idxB: number, refWidth: number, floorZ: number) => {
         const pa = p[idxA];
         const pb = p[idxB];
@@ -1396,38 +1518,38 @@ export class HumanoidRetargetSolver {
         );
         const dz = pa.z - pb.z;
         const clamped = THREE.MathUtils.clamp(dz, -dzMax, dzMax);
-        const targetDz = THREE.MathUtils.lerp(dz, clamped, 0.85);
+        const targetDz = THREE.MathUtils.lerp(dz, clamped, 0.8);
         const midZ = (pa.z + pb.z) * 0.5;
         pa.z = midZ + targetDz * 0.5;
         pb.z = midZ - targetDz * 0.5;
       };
-      clampPairZ(iLHip, iRHip, 0.23, 0.045);
-      clampPairZ(iLShoulder, iRShoulder, 0.36, 0.065);
+      clampPairZ(iLHip, iRHip, refHipW, 0.045);
+      clampPairZ(iLShoulder, iRShoulder, refShW, 0.065);
 
-      // Hierarchical segment Z clamp: keeps limbs consistent with 2D silhouette length
       const enforceLimbZ = (parentIdx: number, childIdx: number, refLen: number, downstream: number[]) => {
         const pa = p[parentIdx];
         const pb = p[childIdx];
         const len2d = Math.hypot(pb.x - pa.x, pb.y - pa.y);
-        const dzMax = Math.sqrt(Math.max(0.0025, refLen * refLen - Math.min(len2d, refLen * 0.98) ** 2));
+        const effRef = Math.max(refLen, len2d * 1.03);
+        const dzMax = Math.sqrt(Math.max(0.0036, effRef * effRef - Math.min(len2d, effRef * 0.98) ** 2));
         const dz = pb.z - pa.z;
-        const clamped = THREE.MathUtils.clamp(dz, -dzMax * 1.08, dzMax * 1.08);
-        const shiftZ = (clamped - dz) * 0.82;
+        const clamped = THREE.MathUtils.clamp(dz, -dzMax * 1.06, dzMax * 1.06);
+        const shiftZ = (clamped - dz) * 0.78;
         pb.z += shiftZ;
         for (let k = 0; k < downstream.length; k++) {
           p[downstream[k]].z += shiftZ;
         }
       };
 
-      enforceLimbZ(iLShoulder, iLElbow, 0.29, [iLWrist, iLIndex, iLPinky]);
-      enforceLimbZ(iLElbow, iLWrist, 0.26, [iLIndex, iLPinky]);
-      enforceLimbZ(iRShoulder, iRElbow, 0.29, [iRWrist, iRIndex, iRPinky]);
-      enforceLimbZ(iRElbow, iRWrist, 0.26, [iRIndex, iRPinky]);
+      enforceLimbZ(iLShoulder, iLElbow, refUArm, [iLWrist, iLIndex, iLPinky]);
+      enforceLimbZ(iLElbow, iLWrist, refFArm, [iLIndex, iLPinky]);
+      enforceLimbZ(iRShoulder, iRElbow, refUArm, [iRWrist, iRIndex, iRPinky]);
+      enforceLimbZ(iRElbow, iRWrist, refFArm, [iRIndex, iRPinky]);
 
-      enforceLimbZ(iLHip, iLKnee, 0.43, [iLAnkle, iLHeel, iLFoot]);
-      enforceLimbZ(iLKnee, iLAnkle, 0.41, [iLHeel, iLFoot]);
-      enforceLimbZ(iRHip, iRKnee, 0.43, [iRAnkle, iRHeel, iRFoot]);
-      enforceLimbZ(iRKnee, iRAnkle, 0.41, [iRHeel, iRFoot]);
+      enforceLimbZ(iLHip, iLKnee, refThigh, [iLAnkle, iLHeel, iLFoot]);
+      enforceLimbZ(iLKnee, iLAnkle, refShin, [iLHeel, iLFoot]);
+      enforceLimbZ(iRHip, iRKnee, refThigh, [iRAnkle, iRHeel, iRFoot]);
+      enforceLimbZ(iRKnee, iRAnkle, refShin, [iRHeel, iRFoot]);
     }
 
     const midHip = _vA.copy(p[iLHip]).add(p[iRHip]).multiplyScalar(0.5);
@@ -1527,7 +1649,7 @@ export class HumanoidRetargetSolver {
         }
       }
 
-      const invScale = this.rootScale > 0 ? 1 / this.rootScale : 1;
+      const invScale = this.hipsParentWorldScale > 1e-5 ? 1 / this.hipsParentWorldScale : 1;
       hipsCal.bone.position.x =
         hipsCal.restLocalPos.x + (this.filteredRootOffset.x * settings.rootMotionScale + this.pelvisPinOffsetX) * invScale;
       hipsCal.bone.position.z =
@@ -1786,12 +1908,13 @@ export class HumanoidRetargetSolver {
       p[iLWrist],
       p[iLIndex],
       p[iLPinky],
+      worldLandmarks[flipCompensate ? LR_SWAP_INDEX[iLWrist] : iLWrist]?.visibility ?? 0.7,
       worldLandmarks[flipCompensate ? LR_SWAP_INDEX[iLIndex] : iLIndex]?.visibility ?? 0.5,
       worldLandmarks[flipCompensate ? LR_SWAP_INDEX[iLPinky] : iLPinky]?.visibility ?? 0.5,
       armOffsetRad,
       armForwardRad,
       torsoClearanceM,
-      bothCrossed ? 0.024 : 0,
+      bothCrossed ? 0.026 : 0,
       settings,
       dt
     );
@@ -1810,6 +1933,7 @@ export class HumanoidRetargetSolver {
       p[iRWrist],
       p[iRIndex],
       p[iRPinky],
+      worldLandmarks[flipCompensate ? LR_SWAP_INDEX[iRWrist] : iRWrist]?.visibility ?? 0.7,
       worldLandmarks[flipCompensate ? LR_SWAP_INDEX[iRIndex] : iRIndex]?.visibility ?? 0.5,
       worldLandmarks[flipCompensate ? LR_SWAP_INDEX[iRPinky] : iRPinky]?.visibility ?? 0.5,
       -armOffsetRad,
@@ -1850,7 +1974,7 @@ export class HumanoidRetargetSolver {
 
     // 7. Stateless Single-Pass Zero-Bounce Floor Grounding + Dual-Foot Pinning & Smooth 2-Bone Leg IK
     if (hipsCal) {
-      const invScale = this.rootScale > 0 ? 1 / this.rootScale : 1;
+      const invScale = this.hipsParentWorldScale > 1e-5 ? 1 / this.hipsParentWorldScale : 1;
       const floorOffsetM = (settings.rigStructure?.floorOffsetCm ?? 0) * 0.01;
       if (settings.footLock) {
         const lFoot = this.calibrated.leftFoot;
@@ -2263,6 +2387,11 @@ export class HumanoidRetargetSolver {
       }
       footCal.bone.updateMatrixWorld(true);
     }
+
+    // Sync IK-solved thigh/shin/foot rotations back into smoothedQuats so foot lift-off is 100% pop-free!
+    if (this.smoothedQuats[thighId]) this.smoothedQuats[thighId]!.copy(thighCal.bone.quaternion);
+    if (this.smoothedQuats[shinId]) this.smoothedQuats[shinId]!.copy(shinCal.bone.quaternion);
+    if (this.smoothedQuats[footId]) this.smoothedQuats[footId]!.copy(footCal.bone.quaternion);
   }
 
   /** Backward-compatible convenience wrapper for landmark + optional live face callers */
@@ -2314,7 +2443,7 @@ export class HumanoidRetargetSolver {
 
     const hipsCal = this.calibrated.hips;
     if (hipsCal && rootPosition && settings.rootMotionScale > 0) {
-      const invScale = this.rootScale > 0 ? 1 / this.rootScale : 1;
+      const invScale = this.hipsParentWorldScale > 1e-5 ? 1 / this.hipsParentWorldScale : 1;
       hipsCal.bone.position.set(
         hipsCal.restLocalPos.x + rootPosition[0] * settings.rootMotionScale * invScale,
         hipsCal.restLocalPos.y + rootPosition[1] * settings.rootMotionScale * invScale,
@@ -2372,6 +2501,7 @@ export class HumanoidRetargetSolver {
 
   private applyTorsoClearanceToArm(
     side: 1 | -1,
+    handPin: HandPinState,
     midHip: THREE.Vector3,
     torsoLen: number,
     shoulderWidth: number,
@@ -2380,9 +2510,11 @@ export class HumanoidRetargetSolver {
     wristOut: THREE.Vector3,
     indexOut: THREE.Vector3,
     pinkyOut: THREE.Vector3,
+    wristVis: number,
     armForwardRad: number,
     torsoClearanceM: number,
-    layerStaggerM: number
+    layerStaggerM: number,
+    dt: number
   ) {
     // 1. Arm Forward Bias: cleanly pivots whole arm chain forward/back around chest lateral axis (_vChestX)
     if (Math.abs(armForwardRad) > 1e-4) {
@@ -2393,53 +2525,78 @@ export class HumanoidRetargetSolver {
       pinkyOut.sub(shoulderPt).applyQuaternion(_qArmFwd).add(shoulderPt);
     }
 
-    if (torsoClearanceM <= 0.002) return;
-
     const torsoHalfW = Math.max(0.11, shoulderWidth * 0.48);
     const upperLen = Math.max(0.18, elbowOut.distanceTo(shoulderPt));
     const foreLen = Math.max(0.16, wristOut.distanceTo(elbowOut));
 
-    // Helper: push an arm joint cleanly outside the chest capsule & guard against cross-body Z-flip into the back
+    // 2. Shoulder Anatomical Cone Guard (prevents upper arm from crossing deeply behind back while crossing inward)
+    _vArmRel.copy(elbowOut).sub(shoulderPt);
+    if (_vArmRel.lengthSq() > 1e-5) {
+      const shLat = _vArmRel.dot(_vChestX);
+      const shFwd = _vArmRel.dot(_vChestZ);
+      const shInward = -shLat * side;
+      if (shInward > 0.02 && shFwd < 0.02) {
+        const pushFront = Math.min(0.24, (0.04 + torsoClearanceM * 0.45) - shFwd);
+        if (pushFront > 0) {
+          elbowOut.addScaledVector(_vChestZ, pushFront);
+          _vArmRel.copy(elbowOut).sub(shoulderPt).normalize().multiplyScalar(upperLen);
+          _vArmDelta.copy(shoulderPt).add(_vArmRel).sub(elbowOut);
+          elbowOut.add(_vArmDelta);
+          wristOut.add(_vArmDelta);
+          indexOut.add(_vArmDelta);
+          pinkyOut.add(_vArmDelta);
+        }
+      }
+    }
+
+    // 3. Chest-Relative Signed Cross-Body Continuity + Elliptical Torso Clearance Shield
+    const effectiveClearance = Math.max(0, torsoClearanceM);
     const resolvePoint = (pt: THREE.Vector3, extraFwd: number, isWrist: boolean): boolean => {
       _vArmRel.copy(pt).sub(midHip);
       const h = _vArmRel.dot(_vChestY);
       const vMask =
         THREE.MathUtils.smoothstep(h, -0.14, 0.03) *
-        (1 - THREE.MathUtils.smoothstep(h, torsoLen + 0.06, torsoLen + 0.2));
+        (1 - THREE.MathUtils.smoothstep(h, torsoLen + 0.06, torsoLen + 0.22));
       if (vMask <= 0.005) return false;
 
       const lat = _vArmRel.dot(_vChestX);
       const fwd = _vArmRel.dot(_vChestZ);
-
-      // How far this arm has crossed inward toward/past the torso centerline (positive = crossed to opposite side!)
       const inwardLat = -lat * side;
       const crossFactor = THREE.MathUtils.smoothstep(
         inwardLat,
-        isWrist ? -torsoHalfW * 0.35 : -torsoHalfW * 0.15,
-        torsoHalfW * 0.18
+        isWrist ? -torsoHalfW * 0.38 : -torsoHalfW * 0.18,
+        torsoHalfW * 0.14
       );
 
       let targetFwd = fwd;
 
-      // Guard A: Cross-Body Front Lock — a crossed wrist/elbow crossing past chest center CANNOT pierce into the back
-      if (crossFactor > 0.01) {
-        const minCrossFwd = (torsoClearanceM + extraFwd + (isWrist ? 0.035 : 0.015)) * crossFactor * vMask;
+      // Guard A: Signed Front-Hemisphere Continuity during Cross-Body Gestures
+      // When a wrist crosses toward/past chest center while previously in front (or occluded), it CANNOT flip to the back!
+      const frontContinuityLock =
+        isWrist &&
+        crossFactor > 0.08 &&
+        ((handPin.hasPrevChestFwd && handPin.prevChestFwd >= -0.025) || wristVis < 0.68);
+      if (crossFactor > 0.01 && (effectiveClearance > 0.002 || frontContinuityLock)) {
+        const baseCrossDepth = Math.max(effectiveClearance, frontContinuityLock ? 0.085 : 0);
+        const minCrossFwd = (baseCrossDepth + extraFwd + (isWrist ? 0.038 : 0.018)) * crossFactor * vMask;
         if (fwd < minCrossFwd) {
           targetFwd = Math.max(targetFwd, minCrossFwd);
         }
       }
 
       // Guard B: Elliptical Chest/Belly Capsule — keeps arms clear of bulky/stylized character chests
-      const rx = torsoHalfW * 0.9 + torsoClearanceM * 0.35;
-      const rz = torsoClearanceM + extraFwd + (isWrist ? 0.04 : 0.02);
-      const nLat = lat / Math.max(0.08, rx);
-      const nFwd = fwd / Math.max(0.05, rz);
-      const r2 = nLat * nLat + nFwd * nFwd;
-      if (r2 < 1.0 && (fwd > -0.06 || crossFactor > 0.15)) {
-        const surfaceFwd = rz * Math.sqrt(Math.max(0, 1 - Math.min(1, nLat * nLat)));
-        const pushedFwd = THREE.MathUtils.lerp(fwd, surfaceFwd, vMask);
-        if (pushedFwd > targetFwd) {
-          targetFwd = pushedFwd;
+      if (effectiveClearance > 0.002) {
+        const rx = torsoHalfW * 0.9 + effectiveClearance * 0.35;
+        const rz = effectiveClearance + extraFwd + (isWrist ? 0.042 : 0.02);
+        const nLat = lat / Math.max(0.08, rx);
+        const nFwd = fwd / Math.max(0.05, rz);
+        const r2 = nLat * nLat + nFwd * nFwd;
+        if (r2 < 1.0 && (fwd > -0.08 || crossFactor > 0.12)) {
+          const surfaceFwd = rz * Math.sqrt(Math.max(0, 1 - Math.min(1, nLat * nLat)));
+          const pushedFwd = THREE.MathUtils.lerp(fwd, surfaceFwd, vMask);
+          if (pushedFwd > targetFwd) {
+            targetFwd = pushedFwd;
+          }
         }
       }
 
@@ -2476,6 +2633,14 @@ export class HumanoidRetargetSolver {
       indexOut.add(_vArmDelta);
       pinkyOut.add(_vArmDelta);
     }
+
+    // Update signed chest-relative wrist forward memory for smooth front-hemisphere continuity
+    const finalWristFwd = _vArmRel.copy(wristOut).sub(midHip).dot(_vChestZ);
+    const memAlpha = dt > 0 ? 1 - Math.exp(-10 * dt) : 1;
+    handPin.prevChestFwd = handPin.hasPrevChestFwd
+      ? THREE.MathUtils.lerp(handPin.prevChestFwd, finalWristFwd, memAlpha)
+      : finalWristFwd;
+    handPin.hasPrevChestFwd = true;
   }
 
   private solveArmChain(
@@ -2492,6 +2657,7 @@ export class HumanoidRetargetSolver {
     wristPtRaw: THREE.Vector3,
     indexPtRaw: THREE.Vector3,
     pinkyPtRaw: THREE.Vector3,
+    wristVis: number,
     indexVis: number,
     pinkyVis: number,
     zOffsetRad: number,
@@ -2509,6 +2675,7 @@ export class HumanoidRetargetSolver {
 
     this.applyTorsoClearanceToArm(
       side,
+      handPin,
       midHip,
       torsoLen,
       shoulderWidth,
@@ -2517,9 +2684,11 @@ export class HumanoidRetargetSolver {
       _vArmWrist,
       _vArmIndex,
       _vArmPinky,
+      wristVis,
       armForwardRad,
       torsoClearanceM,
-      layerStaggerM
+      layerStaggerM,
+      dt
     );
 
     const elbowPt = _vArmElbow;
@@ -2527,13 +2696,15 @@ export class HumanoidRetargetSolver {
     const indexPt = _vArmIndex;
     const pinkyPt = _vArmPinky;
 
-    // 1. Upper Arm: exact shoulder->elbow swing + anatomically clamped elbow-bend twist (eliminates 180° flips!)
+    // 1. Upper Arm: shoulder->elbow swing + continuous unwrapped elbow-hinge twist (zero 140° snap cutoffs!)
     const upperCal = this.calibrated[upperId];
     let hasUpperCarry = false;
+    let hasUpperDir = false;
     if (upperCal) {
       _vDir.copy(elbowPt).sub(shoulderPt);
       if (_vDir.lengthSq() > 1e-6) {
         _vDir.normalize();
+        hasUpperDir = true;
         if (Math.abs(zOffsetRad) > 1e-4) {
           _qOffset.setFromAxisAngle(_vChestZ, zOffsetRad);
           _vDir.applyQuaternion(_qOffset).normalize();
@@ -2544,13 +2715,25 @@ export class HumanoidRetargetSolver {
           const nextLen = _vNextDir.length();
           if (nextLen > 1e-4) _vNextDir.divideScalar(nextLen);
 
+          // Enforce anatomical 1-DOF elbow bend ceiling (0°..148° — prevents folded-back / hyperextended forearms)
+          const cosBend = THREE.MathUtils.clamp(_vDir.dot(_vNextDir), -1, 1);
+          if (cosBend < -0.848) {
+            // > 148° bend: clamp cleanly back to 148° along current bend plane
+            _vPole.crossVectors(_vDir, _vNextDir);
+            if (_vPole.lengthSq() > 1e-5) {
+              _vPole.normalize();
+              _vHingeFwd.crossVectors(_vPole, _vDir).normalize();
+              _vNextDir.copy(_vDir).multiplyScalar(-0.848).addScaledVector(_vHingeFwd, 0.53).normalize();
+            }
+          }
+
           _vPole.crossVectors(_vDir, _vNextDir);
           const bendSin = _vPole.length();
 
-          if (bendSin > 0.2) {
+          if (bendSin > 0.16) {
             _vPole.divideScalar(bendSin);
-            const twistStrength = THREE.MathUtils.smoothstep(bendSin, 0.2, 0.48);
-            this.solveSwingTwistBone(upperId, upperCal, _vDir, _vPole, 1.45, twistStrength, dt, settings.smoothing);
+            const twistStrength = THREE.MathUtils.smoothstep(bendSin, 0.16, 0.44);
+            this.solveSwingTwistBone(upperId, upperCal, _vDir, _vPole, 1.55, twistStrength, dt, settings.smoothing);
           } else {
             this.solveSwingOnlyBone(upperId, upperCal, _vDir, dt, settings.smoothing);
           }
@@ -2581,11 +2764,11 @@ export class HumanoidRetargetSolver {
       }
     }
 
-    // 2. Forearm: exact elbow->wrist swing + smoothly blended palm pronation/supination (zero confidence-threshold snaps!)
+    // 2. Forearm: 1-DOF Anatomical Elbow Hinge Clamp + smooth palm pronation/supination
     const lowerCal = this.calibrated[lowerId];
     const palmSpan = _vPole.copy(indexPt).sub(pinkyPt).length();
     const rawPalmTarget =
-      settings.poleVectorTwist && indexVis > 0.52 && pinkyVis > 0.52 && palmSpan > 0.032 && palmSpan < 0.22
+      settings.poleVectorTwist && indexVis > 0.55 && pinkyVis > 0.55 && palmSpan > 0.035 && palmSpan < 0.22
         ? THREE.MathUtils.clamp(Math.min(indexVis, pinkyVis), 0, 1)
         : 0;
     const confAlpha = dt > 0 ? 1 - Math.exp(-8 * dt) : 1;
@@ -2595,8 +2778,37 @@ export class HumanoidRetargetSolver {
       _vDir.copy(wristPt).sub(elbowPt);
       if (_vDir.lengthSq() > 1e-6) {
         _vDir.normalize();
+
+        // 1-DOF Elbow Hinge Projection: project forearm target into the solved upper arm's true anatomical bend plane!
+        if (upperCal && hasUpperDir && settings.poleVectorTwist) {
+          upperCal.bone.getWorldQuaternion(_qUpperWorld);
+          _qUpperWorldInv.copy(upperCal.restWorldQuat).invert();
+          _qDelta.copy(_qUpperWorld).multiply(_qUpperWorldInv);
+
+          // Solved world upper-arm axis and true elbow hinge axis
+          _vNextDir.copy(upperCal.restWorldDir).applyQuaternion(_qDelta).normalize();
+          _vHingeAxis.copy(upperCal.restWorldPole).applyQuaternion(_qDelta).normalize();
+          // Anatomical forward-bend direction perpendicular to upper arm & hinge axis
+          _vHingeFwd.crossVectors(_vHingeAxis, _vNextDir).normalize();
+
+          const alongUpper = _vDir.dot(_vNextDir);
+          const alongBend = _vDir.dot(_vHingeFwd);
+          const outOfPlane = _vDir.dot(_vHingeAxis);
+
+          // Suppress sideways rubber-noodle bend (softly keep 88% in-plane) and strictly forbid backward hyperextension (< 0°)
+          const clampedBend = Math.max(0, alongBend);
+          const bendAngle = THREE.MathUtils.clamp(Math.atan2(clampedBend, alongUpper), 0, 2.58); // 0°..148°
+          const residualSide = outOfPlane * 0.14;
+          _vDir
+            .copy(_vNextDir)
+            .multiplyScalar(Math.cos(bendAngle))
+            .addScaledVector(_vHingeFwd, Math.sin(bendAngle))
+            .addScaledVector(_vHingeAxis, residualSide)
+            .normalize();
+        }
+
         if (hasUpperCarry) _vDir.applyQuaternion(_qUpperCarry).normalize();
-        if (handPin.palmConf > 0.06 && palmSpan > 0.02) {
+        if (handPin.palmConf > 0.08 && palmSpan > 0.025) {
           _vPole.divideScalar(palmSpan);
           if (hasUpperCarry) _vPole.applyQuaternion(_qUpperCarry).normalize();
           this.solveSwingTwistBone(
@@ -2604,8 +2816,8 @@ export class HumanoidRetargetSolver {
             lowerCal,
             _vDir,
             _vPole,
-            1.15,
-            0.65 * handPin.palmConf,
+            1.1,
+            0.55 * handPin.palmConf,
             dt,
             settings.smoothing
           );
@@ -2618,35 +2830,34 @@ export class HumanoidRetargetSolver {
     // 3. Hand / Wrist: anatomically clamped alignment to forearm (max ~52° flex, smooth, never flips or snaps!)
     const handCal = this.calibrated[handId];
     if (handCal) {
-      const handSmooth = Math.min(0.95, settings.smoothing + 0.22);
+      const handSmooth = Math.min(0.92, settings.smoothing + 0.15);
       _vNextDir.copy(wristPt).sub(elbowPt);
       if (_vNextDir.lengthSq() > 1e-6) {
         _vNextDir.normalize();
         if (hasUpperCarry) _vNextDir.applyQuaternion(_qUpperCarry).normalize();
       }
 
-      if (indexVis > 0.48 || pinkyVis > 0.48) {
+      if (indexVis > 0.5 && pinkyVis > 0.5) {
         _vC.copy(indexPt).add(pinkyPt).multiplyScalar(0.5);
         _vDir.copy(_vC).sub(wristPt);
         if (_vDir.lengthSq() > 1e-5) {
           _vDir.normalize();
           if (hasUpperCarry) _vDir.applyQuaternion(_qUpperCarry).normalize();
-          // Clamp wrist bend strictly inside natural anatomical range (~52° from forearm direction)
           const alignDot = _vDir.dot(_vNextDir);
-          if (alignDot < 0.6) {
-            _vDir.lerp(_vNextDir, THREE.MathUtils.clamp((0.6 - alignDot) / 1.1, 0, 0.85)).normalize();
+          if (alignDot < 0.62) {
+            _vDir.lerp(_vNextDir, THREE.MathUtils.clamp((0.62 - alignDot) / 1.1, 0, 0.85)).normalize();
           }
-          if (handPin.palmConf > 0.1 && palmSpan > 0.02) {
+          if (handPin.palmConf > 0.12 && palmSpan > 0.025) {
             _vPole.copy(indexPt).sub(pinkyPt).normalize();
             if (hasUpperCarry) _vPole.applyQuaternion(_qUpperCarry).normalize();
-            this.solveSwingTwistBone(handId, handCal, _vDir, _vPole, 0.8, 0.65 * handPin.palmConf, dt, handSmooth);
+            this.solveSwingTwistBone(handId, handCal, _vDir, _vPole, 0.78, 0.58 * handPin.palmConf, dt, handSmooth);
           } else {
             this.solveSwingOnlyBone(handId, handCal, _vDir, dt, handSmooth, 0.78);
           }
         }
       } else {
         // Occluded fingers: align hand cleanly along forearm axis
-        this.solveSwingOnlyBone(handId, handCal, _vNextDir, dt, handSmooth, 0.7);
+        this.solveSwingOnlyBone(handId, handCal, _vNextDir, dt, handSmooth, 0.75);
       }
     }
   }
@@ -2666,10 +2877,12 @@ export class HumanoidRetargetSolver {
   ) {
     // 1. Thigh: hip -> knee swing + stance spread offset + knee bend plane twist clamped to natural hip rotation
     const thighCal = this.calibrated[thighId];
+    let hasThighDir = false;
     if (thighCal) {
       _vDir.copy(kneePt).sub(hipPt);
       if (_vDir.lengthSq() > 1e-6) {
         _vDir.normalize();
+        hasThighDir = true;
         if (Math.abs(legSpreadRad) > 1e-4) {
           _qOffset.setFromAxisAngle(_vHipsZ, legSpreadRad);
           _vDir.applyQuaternion(_qOffset).normalize();
@@ -2680,13 +2893,12 @@ export class HumanoidRetargetSolver {
           _vPole.crossVectors(_vDir, _vNextDir);
           const bendSin = _vPole.length();
 
-          if (bendSin > 0.18) {
+          if (bendSin > 0.16) {
             _vPole.divideScalar(bendSin);
-            // Prevent backward knee inversion by ensuring knee hinge agrees with pelvis +X
             if (_vPole.dot(_vHipsX) < 0) {
               _vPole.copy(_vHipsX);
             }
-            const twistStrength = THREE.MathUtils.smoothstep(bendSin, 0.18, 0.42);
+            const twistStrength = THREE.MathUtils.smoothstep(bendSin, 0.16, 0.4);
             this.solveSwingTwistBone(thighId, thighCal, _vDir, _vPole, 0.95, twistStrength, dt, settings.smoothing);
           } else {
             this.solveSwingTwistBone(thighId, thighCal, _vDir, _vHipsX, 0.6, 0.45, dt, settings.smoothing);
@@ -2697,12 +2909,37 @@ export class HumanoidRetargetSolver {
       }
     }
 
-    // 2. Shin: knee -> ankle swing + pelvis/foot lateral pole
+    // 2. Shin: 1-DOF Anatomical Knee Hinge Guard (0°..150° backward flexion only — zero hyperextension or sideways buckle!)
     const shinCal = this.calibrated[shinId];
     if (shinCal) {
       _vDir.copy(anklePt).sub(kneePt);
       if (_vDir.lengthSq() > 1e-6) {
         _vDir.normalize();
+
+        if (thighCal && hasThighDir && settings.poleVectorTwist) {
+          thighCal.bone.getWorldQuaternion(_qUpperWorld);
+          _qUpperWorldInv.copy(thighCal.restWorldQuat).invert();
+          _qDelta.copy(_qUpperWorld).multiply(_qUpperWorldInv);
+
+          _vNextDir.copy(thighCal.restWorldDir).applyQuaternion(_qDelta).normalize();
+          _vHingeAxis.copy(thighCal.restWorldPole).applyQuaternion(_qDelta).normalize();
+          if (_vHingeAxis.dot(_vHipsX) < 0) _vHingeAxis.negate();
+          // Anatomical knee bend folds backward/downward by right-hand rule (+hipsX x thighDir) at every thigh angle
+          _vHingeFwd.crossVectors(_vHingeAxis, _vNextDir).normalize();
+
+          const alongThigh = _vDir.dot(_vNextDir);
+          const alongBackBend = _vDir.dot(_vHingeFwd);
+          const outOfPlane = _vDir.dot(_vHingeAxis);
+          const clampedFlex = Math.max(0, alongBackBend);
+          const kneeAngle = THREE.MathUtils.clamp(Math.atan2(clampedFlex, alongThigh), 0, 2.62); // 0°..150°
+          _vDir
+            .copy(_vNextDir)
+            .multiplyScalar(Math.cos(kneeAngle))
+            .addScaledVector(_vHingeFwd, Math.sin(kneeAngle))
+            .addScaledVector(_vHingeAxis, outOfPlane * 0.16)
+            .normalize();
+        }
+
         if (settings.poleVectorTwist) {
           _vNextDir.copy(footTipPt).sub(heelPt);
           if (_vNextDir.lengthSq() > 1e-5) {
@@ -2731,7 +2968,6 @@ export class HumanoidRetargetSolver {
       if (_vDir.lengthSq() > 1e-5) {
         _vDir.normalize();
         if (settings.poleVectorTwist) {
-          // Use shin up-vector (knee - ankle) instead of world +Y so horizontal / kicked-up legs orient feet accurately
           _vPole.copy(kneePt).sub(anklePt);
           if (_vPole.lengthSq() > 1e-5) _vPole.normalize();
           else _vPole.copy(_worldUp);
@@ -2757,10 +2993,9 @@ export class HumanoidRetargetSolver {
   }
 
   /**
-   * Swing-Twist decomposition with anatomical axial twist clamping:
-   *  - Primary direction (swing) hits liveDir with 100% precision.
-   *  - Secondary pole computes axial twist around liveDir, scaled by twistStrength and clamped to [-maxTwistRad, +maxTwistRad].
-   *  - Mathematically prevents 180° elbow inversions and corkscrew forearms from noisy monocular landmarks.
+   * Continuous Unwrapped Swing-Twist Solver (Retargeting Engine v2):
+   *  - Eliminates the old 140° -> 0° hard discontinuity snap!
+   *  - Unwraps twist angle continuously against previous frame memory and applies smooth tanh saturation.
    */
   private solveSwingTwistBone(
     boneId: CanonicalBoneId,
@@ -2774,11 +3009,9 @@ export class HumanoidRetargetSolver {
   ) {
     safeSetFromUnitVectors(cal.restWorldDir, liveDir, cal.restWorldPole, _qSwing);
 
-    // Where the rest pole naturally lands after minimal-arc swing
     _vSwingPole.copy(cal.restWorldPole).applyQuaternion(_qSwing);
     _vSwingPole.addScaledVector(liveDir, -_vSwingPole.dot(liveDir));
 
-    // Project target pole perpendicular to liveDir
     _vProjPole.copy(livePole).addScaledVector(liveDir, -livePole.dot(liveDir));
 
     if (_vSwingPole.lengthSq() > 1e-5 && _vProjPole.lengthSq() > 1e-5 && twistStrength > 0.01) {
@@ -2787,19 +3020,36 @@ export class HumanoidRetargetSolver {
 
       const cosT = THREE.MathUtils.clamp(_vSwingPole.dot(_vProjPole), -1, 1);
       const sinT = _vCrossScratch.crossVectors(_vSwingPole, _vProjPole).dot(liveDir);
-      let twistAngle = Math.atan2(sinT, cosT);
+      let rawAngle = Math.atan2(sinT, cosT);
 
-      // Ignore sudden near-180° noisy pole reversals; clamp strictly to human anatomical range
-      if (Math.abs(twistAngle) > Math.PI * 0.78) {
-        twistAngle = 0;
-      } else {
-        twistAngle = THREE.MathUtils.clamp(twistAngle * twistStrength, -maxTwistRad, maxTwistRad);
+      // Continuous shortest-arc unwrapping prevents sudden ±180° shoulder/forearm flips!
+      const prevAngle = this.prevTwistAngles[boneId];
+      if (prevAngle !== undefined) {
+        let diff = rawAngle - prevAngle;
+        while (diff > Math.PI) diff -= Math.PI * 2;
+        while (diff < -Math.PI) diff += Math.PI * 2;
+        rawAngle = prevAngle + diff;
       }
 
-      _qTwist.setFromAxisAngle(liveDir, twistAngle);
+      // Smooth C1 saturation into [-maxTwistRad, +maxTwistRad] (no cliff edge!)
+      const targetTwist = maxTwistRad * Math.tanh((rawAngle * twistStrength) / Math.max(0.15, maxTwistRad));
+      const twistAlpha = dt > 0 ? 1 - Math.exp(-16 * dt) : 1;
+      const smoothTwist =
+        prevAngle !== undefined ? THREE.MathUtils.lerp(prevAngle, targetTwist, twistAlpha) : targetTwist;
+      this.prevTwistAngles[boneId] = smoothTwist;
+
+      _qTwist.setFromAxisAngle(liveDir, smoothTwist);
       _qDelta.copy(_qTwist).multiply(_qSwing);
     } else {
-      _qDelta.copy(_qSwing);
+      const prevAngle = this.prevTwistAngles[boneId] ?? 0;
+      const decayed = dt > 0 ? prevAngle * Math.exp(-8 * dt) : 0;
+      this.prevTwistAngles[boneId] = decayed;
+      if (Math.abs(decayed) > 1e-4) {
+        _qTwist.setFromAxisAngle(liveDir, decayed);
+        _qDelta.copy(_qTwist).multiply(_qSwing);
+      } else {
+        _qDelta.copy(_qSwing);
+      }
     }
 
     this.applyWorldDeltaToBone(boneId, cal, _qDelta, 1.0, dt, smoothing);
@@ -2820,7 +3070,6 @@ export class HumanoidRetargetSolver {
       if (boneOff.locked) {
         _qAdjustedTarget.copy(cal.restLocalQuat);
       } else if (Math.abs(boneOff.gain - 1.0) > 0.005) {
-        // Scale delta rotation from restLocalQuat -> localTarget by boneOff.gain (supports 0..1.5 smoothly)
         _qRelDelta.copy(cal.restLocalQuat).invert().multiply(_qAdjustedTarget);
         if (_qRelDelta.w < 0) {
           _qRelDelta.set(-_qRelDelta.x, -_qRelDelta.y, -_qRelDelta.z, -_qRelDelta.w);
@@ -2859,11 +3108,11 @@ export class HumanoidRetargetSolver {
         prev = _qAdjustedTarget.clone();
         this.smoothedQuats[boneId] = prev;
       } else {
-        // Adaptive angular velocity damping: ultra-steady on micro-jitter (< 3°), crisp on intentional moves
+        // Light rotational polish (landmarks are already One-Euro filtered — avoids double-damping lag!)
         const angDiff = prev.angleTo(_qAdjustedTarget);
-        const microSuppress = THREE.MathUtils.smoothstep(angDiff, 0.006, 0.055);
-        const baseLambda = THREE.MathUtils.lerp(22, 4.5, smoothing);
-        const lambda = baseLambda * (0.24 + 0.76 * microSuppress);
+        const microSuppress = THREE.MathUtils.smoothstep(angDiff, 0.004, 0.035);
+        const baseLambda = THREE.MathUtils.lerp(34, 13, smoothing);
+        const lambda = baseLambda * (0.45 + 0.55 * microSuppress);
         const alpha = 1 - Math.exp(-lambda * dt);
         prev.slerp(_qAdjustedTarget, alpha);
       }

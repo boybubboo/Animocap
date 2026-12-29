@@ -589,6 +589,19 @@ export function StageViewport({
 
       const solver = new HumanoidRetargetSolver(modelRoot);
       solver.rootScale = appliedScale;
+      if (format !== 'procedural' && solver.isBindFacingBackwards()) {
+        modelRoot.rotation.y += Math.PI;
+        modelRoot.updateMatrixWorld(true);
+        const rotBox = new THREE.Box3().setFromObject(modelRoot);
+        const rotCenter = new THREE.Vector3();
+        rotBox.getCenter(rotCenter);
+        modelRoot.position.x -= rotCenter.x;
+        modelRoot.position.z -= rotCenter.z;
+        modelRoot.position.y -= rotBox.min.y;
+        modelRoot.updateMatrixWorld(true);
+        solver.facingCorrected180 = true;
+        solver.calibrateRestPose();
+      }
       solverRef.current = solver;
 
       // Skeleton visualization helper

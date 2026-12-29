@@ -41,6 +41,7 @@ import {
   DEFAULT_RIG_STRUCTURE,
   type BoneMapping,
   type BoneOffsetConfig,
+  type BrowserModelRuntimeStatus,
   type CameraPreset,
   type CanonicalBoneId,
   type CompareMode,
@@ -63,8 +64,8 @@ export default function App() {
   const [takes, setTakes] = useState<MotionTake[]>(initialTakes);
   const [activeTakeId, setActiveTakeId] = useState<string>(initialTakes[0].id);
 
-  // Playback state
-  const [isPlaying, setIsPlaying] = useState(true);
+  // Playback state (paused by default until user explicitly plays)
+  const [isPlaying, setIsPlaying] = useState(false);
   const [isLooping, setIsLooping] = useState(true);
   const [playbackSpeed, setPlaybackSpeed] = useState(1);
   const [currentTime, setCurrentTime] = useState(0);
@@ -129,10 +130,24 @@ export default function App() {
     vramGb: null,
     modelLoaded: null,
     error: null,
+    lastCheckedAt: null,
+    latencyMs: null,
+  });
+  const [cudaAutoRetry, setCudaAutoRetry] = useState(false);
+
+  const [browserModelStatus, setBrowserModelStatus] = useState<BrowserModelRuntimeStatus>({
+    poseState: 'idle',
+    loadedPoseTier: null,
+    loadingPoseTier: null,
+    delegate: null,
+    faceState: 'idle',
+    statusMessage: null,
+    error: null,
   });
 
   // Webcam & Video Capture State
   const poseTrackerRef = useRef<GpuPoseTracker | null>(null);
+  const trackerUnsubRef = useRef<(() => void) | null>(null);
   const monitorVideoRef = useRef<HTMLVideoElement | null>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
@@ -196,21 +211,55 @@ export default function App() {
     return () => window.clearTimeout(t);
   }, [notice]);
 
-  // Probe WebGPU adapter and load persisted files from IndexedDB storage on mount
+  // Probe WebGPU adapter, load persisted files, and auto-connect silently when running locally on http://localhost
   useEffect(() => {
-    probeWebGpuAdapter().then(setGpuCaps);
-    listStoredAssets().then((stored) => {
-      if (stored.length > 0) setUploadedAssets(stored);
+    let disposed = false;
+    let retryTimer: number | null = null;
+    probeWebGpuAdapter().then((caps) => {
+      if (!disposed) setGpuCaps(caps);
     });
+    listStoredAssets().then((stored) => {
+      if (!disposed && stored.length > 0) setUploadedAssets(stored);
+    });
+
+    const isLocalHttp =
+      typeof window !== 'undefined' &&
+      window.location.protocol === 'http:' &&
+      (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1');
+
+    if (isLocalHttp) {
+      let attempts = 0;
+      const tryLocalConnect = async () => {
+        if (disposed || attempts >= 15) return;
+        attempts += 1;
+        const res = await checkCudaBridgeServer(solverSettingsRef.current.cudaEndpoint);
+        if (disposed) return;
+        if (res.connected) {
+          setCudaStatus(res);
+          showNotice(
+            'info',
+            `Connected to local RTX bridge (${res.gpuName || 'CUDA GPU'}${res.latencyMs ? ` · ${res.latencyMs} ms` : ''}).`
+          );
+          return;
+        }
+        retryTimer = window.setTimeout(tryLocalConnect, 3000);
+      };
+      tryLocalConnect();
+    }
+
     const blobMap = bufferBlobsRef.current;
     return () => {
+      disposed = true;
+      if (retryTimer !== null) window.clearTimeout(retryTimer);
+      trackerUnsubRef.current?.();
+      trackerUnsubRef.current = null;
       poseTrackerRef.current?.dispose();
       for (const entry of blobMap.values()) {
         if (entry.objectUrl) URL.revokeObjectURL(entry.objectUrl);
       }
       blobMap.clear();
     };
-  }, []);
+  }, [showNotice]);
 
   // Keyboard shortcuts (H = toggle Dock, B = toggle Rig Control Wings, Space = Play/Pause)
   useEffect(() => {
@@ -232,7 +281,11 @@ export default function App() {
 
   const getTracker = useCallback(() => {
     if (!poseTrackerRef.current) {
-      poseTrackerRef.current = new GpuPoseTracker();
+      const tracker = new GpuPoseTracker();
+      poseTrackerRef.current = tracker;
+      trackerUnsubRef.current = tracker.onStatusChange((status) => {
+        setBrowserModelStatus(status);
+      });
     }
     return poseTrackerRef.current;
   }, []);
@@ -485,7 +538,7 @@ export default function App() {
         currentTimeRef.current = 0;
         setCurrentTime(0);
         setSeekVersion((v) => v + 1);
-        setIsPlaying(true);
+        setIsPlaying(false);
         if (taggedTake.videoUrl) {
           setMonitorMode('video');
           setMonitorVisible(true);
@@ -537,7 +590,7 @@ export default function App() {
     currentTimeRef.current = 0;
     setCurrentTime(0);
     setSeekVersion((v) => v + 1);
-    setIsPlaying(true);
+    setIsPlaying(false);
     if (recordedUrl) {
       setMonitorMode('video');
       setMonitorVisible(true);
@@ -671,7 +724,7 @@ export default function App() {
         currentTimeRef.current = 0;
         setCurrentTime(0);
         setSeekVersion((v) => v + 1);
-        setIsPlaying(true);
+        setIsPlaying(false);
         setMonitorMode('video');
         setMonitorVisible(true);
         showNotice(
@@ -788,7 +841,7 @@ export default function App() {
         currentTimeRef.current = 0;
         setCurrentTime(0);
         setSeekVersion((v) => v + 1);
-        setIsPlaying(true);
+        setIsPlaying(false);
         if (taggedTake.videoUrl) {
           setMonitorMode('video');
           setMonitorVisible(true);
@@ -871,7 +924,7 @@ export default function App() {
           currentTimeRef.current = 0;
           setCurrentTime(0);
           setSeekVersion((v) => v + 1);
-          setIsPlaying(true);
+          setIsPlaying(false);
           if (existingTake.videoUrl) {
             setMonitorMode('video');
             setMonitorVisible(true);
@@ -994,11 +1047,79 @@ export default function App() {
   // Local CUDA Bridge Diagnostics & Script Download
   // ============================================================================
 
+  const handlePreloadBrowserModel = useCallback(async () => {
+    const tracker = getTracker();
+    const s = solverSettingsRef.current;
+    const targetTier: BrowserModelVariant = s.modelTier === 'cuda-full' ? 'heavy' : s.modelTier;
+    const wantFace = s.engine === 'google-gnm' && s.captureFace;
+    const tierLabel = targetTier === 'lite' ? 'Lite (5 MB)' : targetTier === 'full' ? 'Full (9 MB)' : 'Heavy (30 MB)';
+
+    try {
+      await tracker.initialize(undefined, targetTier);
+      if (wantFace) {
+        await tracker.initializeFace();
+      }
+      const st = tracker.getStatus();
+      showNotice(
+        'info',
+        `Loaded ${tierLabel} browser pose model on ${st.delegate}${wantFace && st.faceReady ? ' + 52-Blendshape Face' : ''}.`
+      );
+    } catch (err) {
+      showNotice(
+        'error',
+        err instanceof Error ? `Could not load ${tierLabel} model: ${err.message}` : `Could not load ${tierLabel} model.`
+      );
+    }
+  }, [getTracker, showNotice]);
+
   const handleTestCudaBridge = useCallback(async () => {
+    const endpoint = solverSettings.cudaEndpoint.trim();
     setCudaStatus((prev) => ({ ...prev, checking: true, error: null }));
-    const res = await checkCudaBridgeServer(solverSettings.cudaEndpoint);
+    const minFeedbackDelay = new Promise((resolve) => window.setTimeout(resolve, 260));
+    const [res] = await Promise.all([checkCudaBridgeServer(endpoint), minFeedbackDelay]);
     setCudaStatus(res);
-  }, [solverSettings.cudaEndpoint]);
+    if (res.connected) {
+      setCudaAutoRetry(false);
+      showNotice(
+        'info',
+        `Connected to local CUDA bridge (${res.gpuName || 'NVIDIA GPU'}${res.latencyMs ? ` · ${res.latencyMs} ms` : ''}).`
+      );
+    } else {
+      showNotice('error', res.error || `Local CUDA bridge not reachable at ${endpoint}.`);
+    }
+  }, [showNotice, solverSettings.cudaEndpoint]);
+
+  // Quiet background Auto-Connect polling while user starts actionrig_dual_bridge.py locally
+  useEffect(() => {
+    if (!cudaAutoRetry || cudaStatus.connected) return;
+    let cancelled = false;
+    let inFlight = false;
+
+    const probeOnce = async () => {
+      if (cancelled || inFlight) return;
+      inFlight = true;
+      const endpoint = solverSettingsRef.current.cudaEndpoint.trim();
+      setCudaStatus((prev) => ({ ...prev, checking: true }));
+      const res = await checkCudaBridgeServer(endpoint);
+      inFlight = false;
+      if (cancelled) return;
+      setCudaStatus(res);
+      if (res.connected) {
+        setCudaAutoRetry(false);
+        showNotice(
+          'info',
+          `Connected to local CUDA bridge (${res.gpuName || 'NVIDIA GPU'}${res.latencyMs ? ` · ${res.latencyMs} ms` : ''}).`
+        );
+      }
+    };
+
+    probeOnce();
+    const timer = window.setInterval(probeOnce, 3000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [cudaAutoRetry, cudaStatus.connected, showNotice]);
 
   const handleDownloadCudaScript = useCallback(() => {
     const script = generateActionMeshServerScript();
@@ -1466,6 +1587,7 @@ export default function App() {
       {/* Left & Right Bottom-Half Rig Calibration, Shape & Per-Bone Control Wings */}
       <RigControlWings
         visible={rigControlsVisible}
+        rigInfo={rigInfo}
         solverSettings={solverSettings}
         boneMapping={boneMapping}
         canCaptureStillPose={Boolean((isWebcamActive && liveFrameRef.current) || (activeTake && activeTake.frames.length > 0))}
@@ -1495,7 +1617,7 @@ export default function App() {
           currentTimeRef.current = 0;
           setCurrentTime(0);
           setSeekVersion((v) => v + 1);
-          setIsPlaying(true);
+          setIsPlaying(false);
           const chosen = takes.find((t) => t.id === id);
           if (chosen?.videoUrl) {
             setMonitorMode('video');
@@ -1580,6 +1702,10 @@ export default function App() {
           }
         }}
         cudaStatus={cudaStatus}
+        cudaAutoRetry={cudaAutoRetry}
+        onToggleCudaAutoRetry={() => setCudaAutoRetry((v) => !v)}
+        browserModelStatus={browserModelStatus}
+        onPreloadBrowserModel={handlePreloadBrowserModel}
         onTestCudaBridge={handleTestCudaBridge}
         onDownloadCudaScript={handleDownloadCudaScript}
         downloadingModelId={downloadingModelId}
