@@ -237,7 +237,10 @@ def _patch_gsplat_for_windows_cpp20(gsplat_dir: Path) -> bool:
 
 
 _CEIL_DIV_COMPAT_HEADER = """#pragma once
-// ActionRig Studio polyfill: cuda::ceil_div was added in CUDA 12.8 / CCCL 2.8.
+// ActionRig Studio CUDA/MSVC C++20 compatibility helpers:
+//  1) cuda::ceil_div polyfill for CUDA < 12.8 / CCCL < 2.8
+//  2) Device-safe IEEE-754 isfinite/isnan/isinf avoiding MSVC C++20 host-only templates
+#include <cmath>
 #include <cuda_runtime.h>
 #include <type_traits>
 
@@ -257,11 +260,63 @@ ceil_div(T value, U divisor) noexcept {
 }
 } // namespace cuda
 #endif
+
+#ifndef ACTIONRIG_CUDA_MATH_PREDICATES
+#define ACTIONRIG_CUDA_MATH_PREDICATES
+__host__ __device__ inline bool actionrig_isfinite(float x) noexcept {
+#ifdef __CUDA_ARCH__
+    return (__float_as_uint(x) & 0x7F800000u) != 0x7F800000u;
+#else
+    return std::isfinite(x);
+#endif
+}
+__host__ __device__ inline bool actionrig_isfinite(double x) noexcept {
+#ifdef __CUDA_ARCH__
+    return (static_cast<unsigned long long>(__double_as_longlong(x)) & 0x7FF0000000000000ULL) != 0x7FF0000000000000ULL;
+#else
+    return std::isfinite(x);
+#endif
+}
+__host__ __device__ inline bool actionrig_isnan(float x) noexcept {
+#ifdef __CUDA_ARCH__
+    const unsigned int b = __float_as_uint(x);
+    return (b & 0x7F800000u) == 0x7F800000u && (b & 0x007FFFFFu) != 0u;
+#else
+    return std::isnan(x);
+#endif
+}
+__host__ __device__ inline bool actionrig_isnan(double x) noexcept {
+#ifdef __CUDA_ARCH__
+    const unsigned long long b = static_cast<unsigned long long>(__double_as_longlong(x));
+    return (b & 0x7FF0000000000000ULL) == 0x7FF0000000000000ULL && (b & 0x000FFFFFFFFFFFFFULL) != 0ULL;
+#else
+    return std::isnan(x);
+#endif
+}
+__host__ __device__ inline bool actionrig_isinf(float x) noexcept {
+#ifdef __CUDA_ARCH__
+    const unsigned int b = __float_as_uint(x);
+    return (b & 0x7F800000u) == 0x7F800000u && (b & 0x007FFFFFu) == 0u;
+#else
+    return std::isinf(x);
+#endif
+}
+__host__ __device__ inline bool actionrig_isinf(double x) noexcept {
+#ifdef __CUDA_ARCH__
+    const unsigned long long b = static_cast<unsigned long long>(__double_as_longlong(x));
+    return (b & 0x7FF0000000000000ULL) == 0x7FF0000000000000ULL && (b & 0x000FFFFFFFFFFFFFULL) == 0ULL;
+#else
+    return std::isinf(x);
+#endif
+}
+#endif
 """
+
+_MATH_PRED_RE = re.compile(r"(?<![\w.:])(?:(?:cuda::)?std::|::)?(isfinite|isnan|isinf)(\s*\()")
 
 
 def _patch_gsplat_cuda_ceil_div(gsplat_dir: Path) -> None:
-    """Inject a CUDA < 12.8 polyfill for cuda::ceil_div into gsplat CUDA sources that use it."""
+    """Inject CUDA 12.6 / MSVC C++20 compat helpers (cuda::ceil_div + device isfinite/isnan/isinf)."""
     inc_dir = gsplat_dir / "gsplat" / "cuda" / "include"
     csrc_dir = gsplat_dir / "gsplat" / "cuda" / "csrc"
     if not inc_dir.exists() or not csrc_dir.exists():
@@ -272,7 +327,8 @@ def _patch_gsplat_cuda_ceil_div(gsplat_dir: Path) -> None:
         compat_header.write_text(_CEIL_DIV_COMPAT_HEADER, encoding="utf-8")
 
     include_line = '#include "actionrig_cuda_compat.h"\n'
-    patched: list[str] = []
+    patched_ceil: list[str] = []
+    patched_math: list[str] = []
     for ext in ("*.cu", "*.cuh", "*.h", "*.cpp"):
         for root in (csrc_dir, inc_dir):
             for path in root.rglob(ext):
@@ -282,28 +338,53 @@ def _patch_gsplat_cuda_ceil_div(gsplat_dir: Path) -> None:
                     txt = path.read_text(encoding="utf-8", errors="replace")
                 except OSError:
                     continue
-                if "ceil_div" not in txt or "actionrig_cuda_compat.h" in txt:
-                    continue
-                lines = txt.splitlines(keepends=True)
-                insert_idx = 0
-                for idx, line in enumerate(lines):
-                    stripped = line.lstrip()
-                    if stripped.startswith("#include"):
-                        if "<cuda/cmath>" in stripped:
-                            insert_idx = idx + 1
-                            break
-                        insert_idx = idx
-                        break
-                    if stripped.startswith("#pragma once"):
-                        insert_idx = idx + 1
-                lines.insert(insert_idx, include_line)
-                path.write_text("".join(lines), encoding="utf-8")
-                patched.append(str(path.relative_to(gsplat_dir)))
 
-    if patched:
-        log_print(f"  [OK] Added CUDA 12.6 cuda::ceil_div polyfill to: {', '.join(patched)}")
-    else:
-        log_print("  [OK] cuda::ceil_div polyfill already applied.")
+                lines = txt.splitlines(keepends=True)
+                changed_math = False
+                is_cuda_file = path.suffix in (".cu", ".cuh")
+                if is_cuda_file:
+                    new_lines: list[str] = []
+                    for line in lines:
+                        stripped = line.lstrip()
+                        if stripped.startswith("//") or stripped.startswith("#"):
+                            new_lines.append(line)
+                            continue
+                        replaced = _MATH_PRED_RE.sub(lambda m: f"actionrig_{m.group(1)}{m.group(2)}", line)
+                        if replaced != line:
+                            changed_math = True
+                        new_lines.append(replaced)
+                    lines = new_lines
+
+                needs_include = ("ceil_div" in txt or changed_math) and "actionrig_cuda_compat.h" not in txt
+                if needs_include:
+                    insert_idx = 0
+                    for idx, line in enumerate(lines):
+                        stripped = line.lstrip()
+                        if stripped.startswith("#include"):
+                            if "<cuda/cmath>" in stripped:
+                                insert_idx = idx + 1
+                                break
+                            insert_idx = idx
+                            break
+                        if stripped.startswith("#pragma once"):
+                            insert_idx = idx + 1
+                    lines.insert(insert_idx, include_line)
+
+                new_txt = "".join(lines)
+                if new_txt != txt:
+                    path.write_text(new_txt, encoding="utf-8")
+                    rel = str(path.relative_to(gsplat_dir))
+                    if "ceil_div" in txt and needs_include:
+                        patched_ceil.append(rel)
+                    if changed_math:
+                        patched_math.append(rel)
+
+    if patched_ceil:
+        log_print(f"  [OK] Added CUDA 12.6 cuda::ceil_div polyfill to: {', '.join(patched_ceil)}")
+    if patched_math:
+        log_print(f"  [OK] Patched device-safe isfinite/isnan/isinf in: {', '.join(patched_math)}")
+    if not patched_ceil and not patched_math:
+        log_print("  [OK] CUDA 12.6 / MSVC C++20 compat patches already applied.")
 
 
 def find_cuda_bin(preferred_mm: str) -> Path | None:
