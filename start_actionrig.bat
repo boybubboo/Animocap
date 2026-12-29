@@ -5,63 +5,90 @@ title ActionRig Studio Launcher
 cd /d "%~dp0"
 
 echo ================================================================
-echo   ActionRig Studio — One-Click Local RTX Launcher
+echo   ActionRig Studio - One-Click Local RTX Launcher
 echo ================================================================
 echo.
 
+if not exist "package.json" goto missing_project
+
 REM 1. Verify Node.js is available
-where node >nul 2>&1
-if errorlevel 1 (
-    echo [ERROR] Node.js was not found on your PATH.
-    echo Please install the LTS version from https://nodejs.org/ and run this file again.
-    pause
-    exit /b 1
-)
+node -v >nul 2>&1
+if errorlevel 1 goto missing_node
 
-REM 2. Verify Python is available (prefer python, fallback to py -3)
+REM 2. Verify real Python is available (catches Microsoft Store stub)
 set "PY_CMD="
-where python >nul 2>&1
+python --version >nul 2>&1
 if not errorlevel 1 set "PY_CMD=python"
-if not defined PY_CMD (
-    where py >nul 2>&1
-    if not errorlevel 1 set "PY_CMD=py -3"
-)
-if not defined PY_CMD (
-    echo [ERROR] Python 3.10+ was not found on your PATH.
-    echo Please install Python from https://www.python.org/downloads/ (check "Add Python to PATH").
-    pause
-    exit /b 1
-)
+if defined PY_CMD goto check_deps
 
+py -3 --version >nul 2>&1
+if not errorlevel 1 set "PY_CMD=py -3"
+if defined PY_CMD goto check_deps
+
+goto missing_python
+
+:check_deps
 REM 3. Install frontend dependencies once
-if not exist "node_modules" (
-    echo [1/3] First-time setup: installing web app packages (npm install)...
-    call npm install
-    if errorlevel 1 (
-        echo [ERROR] npm install failed. Check the messages above.
-        pause
-        exit /b 1
-    )
-) else (
-    echo [1/3] Web app packages already installed.
-)
+if exist "node_modules" goto deps_ready
+echo [1/3] First-time setup: installing web app packages via npm install...
+call npm install
+if errorlevel 1 goto npm_failed
+goto launch_services
 
+:deps_ready
+echo [1/3] Web app packages already installed.
+
+:launch_services
 REM 4. Start the dual-engine Python GPU bridge in its own window
-echo [2/3] Starting local RTX GPU bridge (Google GNM + Meta ActionMesh v2)...
-echo       (First launch auto-installs PyTorch CUDA + dependencies inside .actionmesh_venv.)
-start "ActionRig GPU Bridge (:8765)" cmd /k "cd /d ""%~dp0"" && %PY_CMD% local_bridge\actionrig_dual_bridge.py"
+echo [2/3] Starting local RTX GPU bridge: Google GNM + Meta ActionMesh v2...
+echo       First launch auto-installs PyTorch CUDA inside .actionmesh_venv.
+start "ActionRig GPU Bridge - Port 8765" /D "%~dp0." cmd /k %PY_CMD% local_bridge\actionrig_dual_bridge.py
 
 REM 5. Launch Vite dev server on http://localhost:3000 in its own window
 echo [3/3] Starting ActionRig Studio at http://localhost:3000 ...
-start "ActionRig Web App (:3000)" cmd /k "cd /d ""%~dp0"" && npm run dev"
+start "ActionRig Web App - Port 3000" /D "%~dp0." cmd /k npm run dev
 
 REM Wait briefly so Vite binds port 3000, then open the browser automatically
-timeout /t 4 /nobreak >nul
+ping 127.0.0.1 -n 5 >nul
 start "" "http://localhost:3000"
 
 echo.
-echo Done! Chrome is opening http://localhost:3000
-echo ActionRig will auto-connect to the GPU bridge the moment it finishes booting.
-echo Keep the two small terminal windows open while using the studio.
+echo Done! Your browser is opening http://localhost:3000
+echo ActionRig will auto-connect to the GPU bridge once it finishes booting.
+echo Keep the two terminal windows open while using the studio.
 echo.
-timeout /t 6 /nobreak >nul
+pause
+exit /b 0
+
+:missing_project
+echo [ERROR] Could not find package.json in this folder:
+echo %CD%
+echo Make sure you extracted the whole ZIP first and run start_actionrig.bat
+echo from inside the extracted Animocap folder.
+echo.
+pause
+exit /b 1
+
+:missing_node
+echo [ERROR] Node.js was not found on your computer.
+echo Please install the LTS version from: https://nodejs.org/
+echo Then restart your computer or double-click start_actionrig.bat again.
+echo.
+pause
+exit /b 1
+
+:missing_python
+echo [ERROR] Python 3.10+ was not found on your computer.
+echo Please install Python from: https://www.python.org/downloads/
+echo IMPORTANT: Check the box "Add Python to PATH" during installation.
+echo Then double-click start_actionrig.bat again.
+echo.
+pause
+exit /b 1
+
+:npm_failed
+echo.
+echo [ERROR] npm install failed. Check the messages above for details.
+echo.
+pause
+exit /b 1
