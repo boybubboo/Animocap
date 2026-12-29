@@ -1296,7 +1296,9 @@ export function ControlDock(props: ControlDockProps) {
                           {downloadingModelId === 'google-gnm-v4'
                             ? 'Downloading GNM v4...'
                             : cudaStatus.installedModels?.gnmV4
-                              ? 'GNM v4 Installed'
+                              ? cudaStatus.diagnostics?.gnmPkgInstalled
+                                ? 'GNM v4 Engine Ready'
+                                : 'GNM v4 Weights Cached'
                               : 'Download Full GNM v4'}
                         </span>
                       </button>
@@ -1307,7 +1309,10 @@ export function ControlDock(props: ControlDockProps) {
                         onClick={() => onDownloadFullModel('meta-actionmesh-v2')}
                         className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 disabled:opacity-50 ${
                           cudaStatus.installedModels?.actionMeshV2
-                            ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
+                            ? cudaStatus.diagnostics?.actionMeshRepoPresent &&
+                              cudaStatus.diagnostics?.actionMeshCudaOps
+                              ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
+                              : 'border-amber-500/40 bg-amber-500/10 text-amber-300'
                             : 'border-amber-500/40 bg-amber-500/10 text-amber-300 hover:bg-amber-500/20'
                         }`}
                       >
@@ -1320,7 +1325,10 @@ export function ControlDock(props: ControlDockProps) {
                           {downloadingModelId === 'meta-actionmesh-v2'
                             ? 'Downloading ActionMesh v2...'
                             : cudaStatus.installedModels?.actionMeshV2
-                              ? 'ActionMesh v2 Installed'
+                              ? cudaStatus.diagnostics?.actionMeshRepoPresent &&
+                                cudaStatus.diagnostics?.actionMeshCudaOps
+                                ? 'ActionMesh v2 Engine Ready'
+                                : 'ActionMesh v2 Weights Cached'
                               : 'Download ActionMesh v2'}
                         </span>
                       </button>

@@ -69,7 +69,7 @@ interface StageViewportProps {
 }
 
 const CAMERA_PRESETS: Record<CameraPreset, { pos: [number, number, number]; target: [number, number, number] }> = {
-  'three-quarter': { pos: [1.85, 1.55, 2.75], target: [0, 0.96, 0] },
+  'three-quarter': { pos: [2.2, 1.65, 3.65], target: [0, 0.85, 0] },
   front: { pos: [0, 1.32, 3.15], target: [0, 0.96, 0] },
   side: { pos: [3.15, 1.32, 0.1], target: [0, 0.96, 0] },
   'upper-body': { pos: [0.55, 1.48, 1.55], target: [0, 1.32, 0] },
@@ -338,7 +338,7 @@ export function StageViewport({
     const height = container.clientHeight || window.innerHeight;
 
     const camera = new THREE.PerspectiveCamera(40, width / height, 0.05, 60);
-    camera.position.set(1.85, 1.55, 2.75);
+    camera.position.set(2.2, 1.65, 3.65);
 
     const renderer = new THREE.WebGLRenderer({
       antialias: !isSoftwareGl,
@@ -437,7 +437,7 @@ export function StageViewport({
 
     // OrbitControls
     const controls = new OrbitControls(camera, renderer.domElement);
-    controls.target.set(0, 0.96, 0);
+    controls.target.set(0, 0.85, 0);
     controls.enableDamping = !isSoftwareGl;
     controls.dampingFactor = 0.06;
     controls.minDistance = 0.45;
