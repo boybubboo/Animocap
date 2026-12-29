@@ -1,0 +1,6 @@
+{
+  "name": "ActionRig Studio",
+  "description": "Three.js GPU-accelerated motion capture and Meta ActionMesh v2 retargeting studio to animate rigged GLB and FBX characters from recorded acting video.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

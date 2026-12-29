@@ -1,0 +1,803 @@
+import { useRef, useState } from 'react';
+import {
+  Camera,
+  ChevronDown,
+  ChevronUp,
+  Cpu,
+  Download,
+  Eye,
+  Film,
+  Pause,
+  Play,
+  RefreshCw,
+  Repeat,
+  RotateCcw,
+  Sliders,
+  Square,
+  Upload,
+  User,
+  Video,
+} from 'lucide-react';
+import {
+  CANONICAL_BONE_LIST,
+  type BoneMapping,
+  type CameraPreset,
+  type CanonicalBoneId,
+  type CudaServerStatus,
+  type GpuCapabilities,
+  type MotionTake,
+  type RigInfo,
+  type SolverSettings,
+} from '../types/mocap';
+
+export type DockTab = 'capture' | 'character' | 'solver' | 'export';
+
+interface ControlDockProps {
+  collapsed: boolean;
+  onToggleCollapsed: () => void;
+  activeTab: DockTab;
+  onTabChange: (tab: DockTab) => void;
+
+  // Playback & Takes
+  takes: MotionTake[];
+  activeTake: MotionTake | null;
+  onSelectTake: (id: string) => void;
+  isPlaying: boolean;
+  onTogglePlay: () => void;
+  isLooping: boolean;
+  onToggleLoop: () => void;
+  playbackSpeed: number;
+  onChangeSpeed: (speed: number) => void;
+  currentTime: number;
+  onSeek: (timeSec: number) => void;
+
+  // Capture & Webcam / Video
+  isWebcamActive: boolean;
+  isRecording: boolean;
+  countdown: number | null;
+  isProcessingVideo: boolean;
+  processingPct: number;
+  processingStatus: string;
+  onStartWebcam: () => void;
+  onStopWebcam: () => void;
+  onStartRecordTake: () => void;
+  onStopRecordTake: () => void;
+  onUploadVideoFile: (file: File) => void;
+  onReprocessWithActionMeshCuda: () => void;
+
+  // Character Rig
+  rigInfo: RigInfo | null;
+  boneMapping: BoneMapping;
+  showSkeleton: boolean;
+  xrayMesh: boolean;
+  onUploadRigFile: (file: File) => void;
+  onResetStudioRig: () => void;
+  onChangeBoneMapping: (boneId: CanonicalBoneId, rigBoneName: string) => void;
+  onToggleSkeleton: () => void;
+  onToggleXray: () => void;
+  onRecalibratePose: () => void;
+
+  // Camera
+  cameraPreset: CameraPreset;
+  onSelectCameraPreset: (preset: CameraPreset) => void;
+
+  // Solver & GPU / CUDA Bridge
+  gpuCaps: GpuCapabilities;
+  solverSettings: SolverSettings;
+  onUpdateSolver: (patch: Partial<SolverSettings>) => void;
+  cudaStatus: CudaServerStatus;
+  onTestCudaBridge: () => void;
+  onDownloadCudaScript: () => void;
+
+  // Export
+  exportFps: 30 | 60;
+  onChangeExportFps: (fps: 30 | 60) => void;
+  exportClipName: string;
+  onChangeExportClipName: (name: string) => void;
+  isExporting: boolean;
+  onExportGlb: () => void;
+  onExportBvh: () => void;
+  onExportJson: () => void;
+}
+
+function formatTimecode(sec: number): string {
+  const safe = Math.max(0, sec);
+  const mins = Math.floor(safe / 60);
+  const secs = Math.floor(safe % 60);
+  const frames = Math.floor((safe % 1) * 30);
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}.${String(frames).padStart(2, '0')}`;
+}
+
+export function ControlDock(props: ControlDockProps) {
+  const {
+    collapsed,
+    onToggleCollapsed,
+    activeTab,
+    onTabChange,
+    takes,
+    activeTake,
+    onSelectTake,
+    isPlaying,
+    onTogglePlay,
+    isLooping,
+    onToggleLoop,
+    playbackSpeed,
+    onChangeSpeed,
+    currentTime,
+    onSeek,
+    isWebcamActive,
+    isRecording,
+    countdown,
+    isProcessingVideo,
+    processingPct,
+    processingStatus,
+    onStartWebcam,
+    onStopWebcam,
+    onStartRecordTake,
+    onStopRecordTake,
+    onUploadVideoFile,
+    onReprocessWithActionMeshCuda,
+    rigInfo,
+    boneMapping,
+    showSkeleton,
+    xrayMesh,
+    onUploadRigFile,
+    onResetStudioRig,
+    onChangeBoneMapping,
+    onToggleSkeleton,
+    onToggleXray,
+    onRecalibratePose,
+    cameraPreset,
+    onSelectCameraPreset,
+    gpuCaps,
+    solverSettings,
+    onUpdateSolver,
+    cudaStatus,
+    onTestCudaBridge,
+    onDownloadCudaScript,
+    exportFps,
+    onChangeExportFps,
+    exportClipName,
+    onChangeExportClipName,
+    isExporting,
+    onExportGlb,
+    onExportBvh,
+    onExportJson,
+  } = props;
+
+  const videoInputRef = useRef<HTMLInputElement | null>(null);
+  const rigInputRef = useRef<HTMLInputElement | null>(null);
+  const [showBoneMapper, setShowBoneMapper] = useState(false);
+
+  const duration = activeTake?.duration ?? 0;
+
+  return (
+    <div
+      className="fixed bottom-4 left-1/2 z-20 -translate-x-1/2 transition-transform duration-200 ease-out"
+      style={{
+        width: 'min(940px, 94vw)',
+        transform: collapsed ? 'translate(-50%, calc(100% - 34px))' : 'translate(-50%, 0)',
+      }}
+    >
+      {/* Hidden File Inputs */}
+      <input
+        ref={videoInputRef}
+        type="file"
+        accept="video/mp4,video/webm,video/quicktime,.mp4,.webm,.mov"
+        className="hidden"
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          if (file) onUploadVideoFile(file);
+          e.target.value = '';
+        }}
+      />
+      <input
+        ref={rigInputRef}
+        type="file"
+        accept=".glb,.gltf,.fbx"
+        className="hidden"
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          if (file) onUploadRigFile(file);
+          e.target.value = '';
+        }}
+      />
+
+      {/* Collapse / Expand Handle */}
+      <div className="flex justify-center">
+        <button
+          type="button"
+          onClick={onToggleCollapsed}
+          className="flex items-center gap-1.5 rounded-t-lg border border-b-0 border-slate-800 bg-[#0e1117] px-3.5 py-1.5 text-xs font-medium text-slate-300 hover:text-white transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-amber-500"
+        >
+          {collapsed ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+          <span>{collapsed ? 'Show Controls' : 'Hide Controls'}</span>
+          <span className="text-slate-500 font-mono-tabular">(H)</span>
+        </button>
+      </div>
+
+      {/* Unified Studio Dock Panel (Solid dark surface, NO backdrop-filter over WebGL) */}
+      <div className="rounded-xl border border-slate-800 bg-[#0e1117] shadow-2xl overflow-hidden">
+        {/* Top Row: Workflow Tabs + Compact Camera Angles */}
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800/90 px-4 py-2.5">
+          <div className="flex items-center gap-1 rounded-lg bg-[#151a23] p-1">
+            {(
+              [
+                { id: 'capture', label: 'Capture & Video', icon: Video },
+                { id: 'character', label: 'Rigged Character', icon: User },
+                { id: 'solver', label: 'ActionMesh Solver', icon: Cpu },
+                { id: 'export', label: 'Bake & Export', icon: Download },
+              ] as const
+            ).map(({ id, label, icon: Icon }) => (
+              <button
+                key={id}
+                type="button"
+                onClick={() => onTabChange(id)}
+                className={`flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-amber-500 ${
+                  activeTab === id
+                    ? 'bg-[#222938] text-white shadow-sm'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                <Icon className="w-3.5 h-3.5" />
+                <span>{label}</span>
+              </button>
+            ))}
+          </div>
+
+          {/* Camera Viewpoint Switcher */}
+          <div className="flex items-center gap-1.5 text-xs">
+            <span className="text-slate-500 hidden sm:inline">View</span>
+            {(
+              [
+                { id: 'three-quarter', label: '3/4' },
+                { id: 'front', label: 'Front' },
+                { id: 'side', label: 'Side' },
+                { id: 'upper-body', label: 'Upper' },
+              ] as const
+            ).map((v) => (
+              <button
+                key={v.id}
+                type="button"
+                onClick={() => onSelectCameraPreset(v.id)}
+                className={`rounded px-2 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                  cameraPreset === v.id
+                    ? 'bg-amber-500/15 text-amber-400'
+                    : 'text-slate-400 hover:bg-slate-800 hover:text-slate-200'
+                }`}
+              >
+                {v.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {/* Active Tab Body */}
+        <div className="px-4 py-3.5">
+          {/* TAB 1: CAPTURE & VIDEO */}
+          {activeTab === 'capture' && (
+            <div className="space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex flex-wrap items-center gap-2">
+                  {!isWebcamActive ? (
+                    <button
+                      type="button"
+                      onClick={onStartWebcam}
+                      disabled={isProcessingVideo}
+                      className="flex items-center gap-2 rounded-lg bg-amber-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-amber-400 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+                    >
+                      <Camera className="w-3.5 h-3.5" />
+                      <span>Open Camera</span>
+                    </button>
+                  ) : !isRecording && countdown === null ? (
+                    <>
+                      <button
+                        type="button"
+                        onClick={onStartRecordTake}
+                        className="flex items-center gap-2 rounded-lg bg-red-600 px-4 py-2 text-xs font-semibold text-white hover:bg-red-500 transition-colors whitespace-nowrap shrink-0"
+                      >
+                        <Video className="w-3.5 h-3.5" />
+                        <span>Record Acting (3s)</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={onStopWebcam}
+                        className="rounded-lg border border-slate-700 bg-[#151a23] px-3 py-2 text-xs font-medium text-slate-300 hover:text-white transition-colors whitespace-nowrap shrink-0"
+                      >
+                        Stop Camera
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={onStopRecordTake}
+                      className="flex items-center gap-2 rounded-lg bg-red-600 px-4 py-2 text-xs font-semibold text-white hover:bg-red-500 transition-colors whitespace-nowrap shrink-0"
+                    >
+                      <Square className="w-3.5 h-3.5 fill-current" />
+                      <span>{countdown !== null ? `Starting in ${countdown}...` : 'Stop & Convert Take'}</span>
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={() => videoInputRef.current?.click()}
+                    disabled={isProcessingVideo}
+                    className="flex items-center gap-2 rounded-lg border border-slate-700 bg-[#151a23] px-3.5 py-2 text-xs font-medium text-slate-200 hover:border-slate-500 hover:text-white disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+                  >
+                    <Upload className="w-3.5 h-3.5" />
+                    <span>Upload Acting Video</span>
+                  </button>
+
+                  {activeTake?.videoBlob && cudaStatus.connected && (
+                    <button
+                      type="button"
+                      onClick={onReprocessWithActionMeshCuda}
+                      disabled={isProcessingVideo}
+                      className="flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs font-medium text-amber-300 hover:bg-amber-500/20 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+                    >
+                      <Cpu className="w-3.5 h-3.5" />
+                      <span>Refine via ActionMesh v2 CUDA</span>
+                    </button>
+                  )}
+                </div>
+
+                {/* Take Selector */}
+                <div className="flex items-center gap-2">
+                  <label htmlFor="take-select" className="text-xs text-slate-400 whitespace-nowrap">
+                    Take
+                  </label>
+                  <select
+                    id="take-select"
+                    value={activeTake?.id || ''}
+                    onChange={(e) => onSelectTake(e.target.value)}
+                    className="rounded-lg border border-slate-700 bg-[#151a23] px-3 py-1.5 text-xs text-slate-100 focus:border-amber-500 focus:outline-none max-w-[220px]"
+                  >
+                    {takes.map((t) => (
+                      <option key={t.id} value={t.id}>
+                        {t.name} ({t.duration.toFixed(1)}s)
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              {/* Extraction Progress Bar */}
+              {isProcessingVideo && (
+                <div className="space-y-1.5 pt-1">
+                  <div className="flex items-center justify-between text-xs text-slate-300">
+                    <span>{processingStatus}</span>
+                    <span className="font-mono-tabular text-amber-400">{processingPct}%</span>
+                  </div>
+                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
+                    <div
+                      className="h-full bg-amber-500 transition-all duration-150"
+                      style={{ width: `${processingPct}%` }}
+                    />
+                  </div>
+                </div>
+              )}
+
+              {/* Playback Timeline Bar */}
+              <div className="flex items-center gap-3 pt-1 border-t border-slate-800/80">
+                <button
+                  type="button"
+                  onClick={onTogglePlay}
+                  disabled={!activeTake || isWebcamActive}
+                  aria-label={isPlaying ? 'Pause' : 'Play'}
+                  className="flex h-8 w-8 items-center justify-center rounded-lg bg-[#19202d] text-slate-100 hover:bg-[#232c3d] disabled:opacity-40 transition-colors shrink-0"
+                >
+                  {isPlaying ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5 ml-0.5" />}
+                </button>
+
+                <span className="font-mono-tabular text-xs text-slate-300 w-16 shrink-0">
+                  {formatTimecode(currentTime)}
+                </span>
+
+                <input
+                  type="range"
+                  min={0}
+                  max={Math.max(0.1, duration)}
+                  step={0.01}
+                  value={Math.min(currentTime, duration)}
+                  disabled={!activeTake || isWebcamActive}
+                  onChange={(e) => onSeek(Number(e.target.value))}
+                  aria-label="Timeline scrubber"
+                  className="studio-slider flex-1"
+                />
+
+                <span className="font-mono-tabular text-xs text-slate-500 w-16 text-right shrink-0">
+                  {formatTimecode(duration)}
+                </span>
+
+                <button
+                  type="button"
+                  onClick={onToggleLoop}
+                  aria-label="Toggle loop"
+                  className={`flex h-8 w-8 items-center justify-center rounded-lg transition-colors shrink-0 ${
+                    isLooping ? 'bg-amber-500/15 text-amber-400' : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  <Repeat className="w-3.5 h-3.5" />
+                </button>
+
+                <select
+                  aria-label="Playback speed"
+                  value={playbackSpeed}
+                  onChange={(e) => onChangeSpeed(Number(e.target.value))}
+                  className="rounded-lg border border-slate-800 bg-[#151a23] px-2 py-1 text-xs font-mono-tabular text-slate-300 focus:border-amber-500 focus:outline-none"
+                >
+                  <option value={0.25}>0.25x</option>
+                  <option value={0.5}>0.5x</option>
+                  <option value={1}>1.0x</option>
+                  <option value={1.5}>1.5x</option>
+                </select>
+              </div>
+            </div>
+          )}
+
+          {/* TAB 2: RIGGED CHARACTER (GLB / FBX) */}
+          {activeTab === 'character' && (
+            <div className="space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => rigInputRef.current?.click()}
+                    className="flex items-center gap-2 rounded-lg bg-amber-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-amber-400 transition-colors whitespace-nowrap shrink-0"
+                  >
+                    <Upload className="w-3.5 h-3.5" />
+                    <span>Load Rigged GLB / FBX</span>
+                  </button>
+
+                  {rigInfo?.format !== 'procedural' && (
+                    <button
+                      type="button"
+                      onClick={onResetStudioRig}
+                      className="flex items-center gap-1.5 rounded-lg border border-slate-700 bg-[#151a23] px-3 py-2 text-xs font-medium text-slate-300 hover:text-white transition-colors whitespace-nowrap shrink-0"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" />
+                      <span>Use Studio Mannequin</span>
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={onToggleSkeleton}
+                    className={`flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                      showSkeleton
+                        ? 'border-amber-500/50 bg-amber-500/10 text-amber-300'
+                        : 'border-slate-700 bg-[#151a23] text-slate-300 hover:text-white'
+                    }`}
+                  >
+                    <Eye className="w-3.5 h-3.5" />
+                    <span>Skeleton Overlay</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={onToggleXray}
+                    className={`rounded-lg border px-3 py-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                      xrayMesh
+                        ? 'border-amber-500/50 bg-amber-500/10 text-amber-300'
+                        : 'border-slate-700 bg-[#151a23] text-slate-300 hover:text-white'
+                    }`}
+                  >
+                    X-Ray Mesh
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setShowBoneMapper((v) => !v)}
+                    className={`flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                      showBoneMapper
+                        ? 'border-slate-500 bg-[#222938] text-white'
+                        : 'border-slate-700 bg-[#151a23] text-slate-300 hover:text-white'
+                    }`}
+                  >
+                    <Sliders className="w-3.5 h-3.5" />
+                    <span>{showBoneMapper ? 'Hide Bone Map' : 'Edit Bone Map'}</span>
+                  </button>
+                </div>
+
+                {rigInfo && (
+                  <div className="flex items-center gap-2 text-xs text-slate-400">
+                    <span className="text-slate-200 font-medium truncate max-w-[170px]">{rigInfo.name}</span>
+                    <span aria-hidden="true">·</span>
+                    <span className="font-mono-tabular">
+                      {rigInfo.mappedCount}/{CANONICAL_BONE_LIST.length} joints mapped
+                    </span>
+                    <span aria-hidden="true">·</span>
+                    <span>{rigInfo.detectedRestPose}</span>
+                  </div>
+                )}
+              </div>
+
+              {/* Expandable Bone Mapping Table */}
+              {showBoneMapper && rigInfo && (
+                <div className="border-t border-slate-800 pt-3">
+                  <div className="flex items-center justify-between mb-2">
+                    <p className="text-xs text-slate-400">
+                      Detected {rigInfo.detectedStandard} ({rigInfo.boneCount} bones). Remap any bone below if your custom rig uses non-standard naming.
+                    </p>
+                    <button
+                      type="button"
+                      onClick={onRecalibratePose}
+                      className="flex items-center gap-1.5 text-xs font-medium text-amber-400 hover:text-amber-300 whitespace-nowrap shrink-0"
+                    >
+                      <RefreshCw className="w-3 h-3" />
+                      <span>Recalibrate Bind Pose</span>
+                    </button>
+                  </div>
+                  <div className="studio-scroll grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 max-h-44 overflow-y-auto pr-1">
+                    {CANONICAL_BONE_LIST.map((item) => (
+                      <div key={item.id} className="flex items-center justify-between gap-2 text-xs">
+                        <label htmlFor={`bone-${item.id}`} className="text-slate-300 truncate">
+                          {item.label}
+                        </label>
+                        <select
+                          id={`bone-${item.id}`}
+                          value={boneMapping[item.id] || ''}
+                          onChange={(e) => onChangeBoneMapping(item.id, e.target.value)}
+                          className="w-36 rounded border border-slate-700 bg-[#151a23] px-2 py-1 text-xs text-slate-200 focus:border-amber-500 focus:outline-none truncate"
+                        >
+                          <option value="">Unmapped</option>
+                          {rigInfo.boneNames.map((bn) => (
+                            <option key={bn} value={bn}>
+                              {bn}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {!showBoneMapper && (
+                <p className="text-xs text-slate-400">
+                  Drag and drop any rigged Mixamo, Ready Player Me, Blender Rigify, or Unreal humanoid <span className="text-slate-200">.glb</span> or <span className="text-slate-200">.fbx</span> directly onto the 3D stage to retarget immediately.
+                </p>
+              )}
+            </div>
+          )}
+
+          {/* TAB 3: ACTIONMESH SOLVER & NVIDIA GPU BRIDGE */}
+          {activeTab === 'solver' && (
+            <div className="space-y-3.5">
+              {/* Engine Selection + Hardware GPU readout */}
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-1 rounded-lg bg-[#151a23] p-1">
+                  <button
+                    type="button"
+                    onClick={() => onUpdateSolver({ engine: 'browser-gpu' })}
+                    className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                      solverSettings.engine === 'browser-gpu'
+                        ? 'bg-[#222938] text-white'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    Browser GPU Solver (Instant)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onUpdateSolver({ engine: 'actionmesh-v2-cuda' })}
+                    className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                      solverSettings.engine === 'actionmesh-v2-cuda'
+                        ? 'bg-[#222938] text-white'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    Local NVIDIA CUDA — Meta ActionMesh v2
+                  </button>
+                </div>
+
+                <div className="text-xs text-slate-400 truncate max-w-sm">
+                  <span className={gpuCaps.isNvidia ? 'text-amber-400 font-medium' : 'text-slate-300'}>
+                    {gpuCaps.rendererName}
+                  </span>
+                  <span aria-hidden="true"> · </span>
+                  <span>{gpuCaps.hasWebGpu ? 'WebGPU + WebGL2' : 'WebGL2'}</span>
+                </div>
+              </div>
+
+              {/* Local NVIDIA CUDA Bridge Config (when selected) */}
+              {solverSettings.engine === 'actionmesh-v2-cuda' && (
+                <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-800/80 pt-3">
+                  <div className="flex flex-wrap items-center gap-2 flex-1 min-w-[260px]">
+                    <label htmlFor="cuda-url" className="text-xs text-slate-400 whitespace-nowrap">
+                      CUDA Bridge URL
+                    </label>
+                    <input
+                      id="cuda-url"
+                      type="text"
+                      value={solverSettings.cudaEndpoint}
+                      onChange={(e) => onUpdateSolver({ cudaEndpoint: e.target.value })}
+                      className="flex-1 min-w-[180px] rounded-lg border border-slate-700 bg-[#151a23] px-3 py-1.5 text-xs font-mono-tabular text-slate-100 focus:border-amber-500 focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={onTestCudaBridge}
+                      disabled={cudaStatus.checking}
+                      className="rounded-lg border border-slate-700 bg-[#19202d] px-3 py-1.5 text-xs font-medium text-slate-200 hover:text-white disabled:opacity-50 whitespace-nowrap shrink-0"
+                    >
+                      {cudaStatus.checking ? 'Checking...' : 'Test Connection'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={onDownloadCudaScript}
+                      className="flex items-center gap-1.5 rounded-lg bg-amber-500/15 px-3 py-1.5 text-xs font-medium text-amber-300 hover:bg-amber-500/25 whitespace-nowrap shrink-0"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      <span>Download actionmesh_v2_server.py</span>
+                    </button>
+                  </div>
+                  <div className="text-xs w-full">
+                    {cudaStatus.connected ? (
+                      <span className="text-emerald-400">
+                        Connected to {cudaStatus.gpuName}
+                        {cudaStatus.vramGb ? ` (${cudaStatus.vramGb} GB VRAM)` : ''} — {cudaStatus.modelLoaded}
+                      </span>
+                    ) : (
+                      <span className="text-slate-400">
+                        {cudaStatus.error ||
+                          'Run actionmesh_v2_server.py locally on your NVIDIA RTX laptop to process videos via PyTorch CUDA ActionMesh v2. Falls back to Browser GPU automatically when offline.'}
+                      </span>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {/* Retargeting Accuracy Sliders & Toggles */}
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 border-t border-slate-800/80 pt-3">
+                <div className="space-y-1">
+                  <div className="flex justify-between text-xs">
+                    <span className="text-slate-400">One-Euro Smoothing</span>
+                    <span className="font-mono-tabular text-slate-200">{Math.round(solverSettings.smoothing * 100)}%</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={1}
+                    step={0.05}
+                    value={solverSettings.smoothing}
+                    onChange={(e) => onUpdateSolver({ smoothing: Number(e.target.value) })}
+                    className="studio-slider w-full"
+                  />
+                </div>
+
+                <div className="space-y-1">
+                  <div className="flex justify-between text-xs">
+                    <span className="text-slate-400">Root Hip Motion</span>
+                    <span className="font-mono-tabular text-slate-200">{Math.round(solverSettings.rootMotionScale * 100)}%</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={1.5}
+                    step={0.05}
+                    value={solverSettings.rootMotionScale}
+                    onChange={(e) => onUpdateSolver({ rootMotionScale: Number(e.target.value) })}
+                    className="studio-slider w-full"
+                  />
+                </div>
+
+                <div className="space-y-1">
+                  <div className="flex justify-between text-xs">
+                    <span className="text-slate-400">Arm Offset</span>
+                    <span className="font-mono-tabular text-slate-200">
+                      {solverSettings.armOffsetDeg > 0 ? `+${solverSettings.armOffsetDeg}°` : `${solverSettings.armOffsetDeg}°`}
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={-25}
+                    max={25}
+                    step={1}
+                    value={solverSettings.armOffsetDeg}
+                    onChange={(e) => onUpdateSolver({ armOffsetDeg: Number(e.target.value) })}
+                    className="studio-slider w-full"
+                  />
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-5 pt-0.5 text-xs text-slate-300">
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={solverSettings.footLock}
+                    onChange={(e) => onUpdateSolver({ footLock: e.target.checked })}
+                    className="accent-amber-500 rounded"
+                  />
+                  <span>Floor Grounding Lock</span>
+                </label>
+
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={solverSettings.mirror}
+                    onChange={(e) => onUpdateSolver({ mirror: e.target.checked })}
+                    className="accent-amber-500 rounded"
+                  />
+                  <span>Mirror Actor Left/Right</span>
+                </label>
+              </div>
+            </div>
+          )}
+
+          {/* TAB 4: BAKE & EXPORT */}
+          {activeTab === 'export' && (
+            <div className="space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex flex-wrap items-center gap-3">
+                  <div className="flex items-center gap-2">
+                    <label htmlFor="clip-name" className="text-xs text-slate-400 whitespace-nowrap">
+                      Clip Name
+                    </label>
+                    <input
+                      id="clip-name"
+                      type="text"
+                      value={exportClipName}
+                      onChange={(e) => onChangeExportClipName(e.target.value)}
+                      placeholder="ActingTake_01"
+                      className="w-44 rounded-lg border border-slate-700 bg-[#151a23] px-3 py-1.5 text-xs text-slate-100 focus:border-amber-500 focus:outline-none"
+                    />
+                  </div>
+
+                  <div className="flex items-center gap-1 rounded-lg bg-[#151a23] p-1 text-xs">
+                    {([30, 60] as const).map((fps) => (
+                      <button
+                        key={fps}
+                        type="button"
+                        onClick={() => onChangeExportFps(fps)}
+                        className={`rounded px-2.5 py-1 font-mono-tabular transition-colors ${
+                          exportFps === fps ? 'bg-[#222938] text-white' : 'text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        {fps} FPS
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={onExportGlb}
+                    disabled={isExporting || !activeTake}
+                    className="flex items-center gap-2 rounded-lg bg-amber-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-amber-400 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>{isExporting ? 'Baking...' : 'Export Animated GLB'}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={onExportBvh}
+                    disabled={isExporting || !activeTake}
+                    className="flex items-center gap-1.5 rounded-lg border border-slate-700 bg-[#151a23] px-3.5 py-2 text-xs font-medium text-slate-200 hover:border-slate-500 hover:text-white disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+                  >
+                    <Film className="w-3.5 h-3.5" />
+                    <span>Export BVH (FBX / Blender)</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={onExportJson}
+                    disabled={isExporting || !activeTake}
+                    className="rounded-lg border border-slate-700 bg-[#151a23] px-3 py-2 text-xs font-medium text-slate-300 hover:text-white disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+                  >
+                    Clip JSON
+                  </button>
+                </div>
+              </div>
+
+              <p className="text-xs text-slate-400">
+                Bakes every retargeted bone track into an optimized <span className="text-slate-200">THREE.AnimationClip</span> and embeds it cleanly into your rigged <span className="text-slate-200">.glb</span>, or exports <span className="text-slate-200">.bvh</span> for FBX pipelines in Blender, Maya, and Unreal Engine.
+              </p>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
