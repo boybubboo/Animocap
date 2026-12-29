@@ -9,6 +9,7 @@ compiles diso & gsplat for the detected GPU architecture, and verifies imports.
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -136,15 +137,99 @@ def print_recent_compiler_errors(start_marker: str) -> None:
     for i, line in enumerate(lines):
         if start_marker in line:
             idx = i
-    hits = [
-        l for l in lines[idx:]
-        if any(tok in l for tok in ("cudafe++", "ACCESS_VIOLATION", "nvcc error", "nvcc fatal", "fatal error", "error C", "FAILED:"))
-    ]
-    if hits:
+    error_tokens = (
+        "cudafe++",
+        "ACCESS_VIOLATION",
+        "nvcc error",
+        "nvcc fatal",
+        "fatal error",
+        "error C",
+        "error D",
+        "error:",
+        "#error",
+        "No such file",
+        "FAILED:",
+    )
+    shown: list[str] = []
+    seen: set[str] = set()
+    for i in range(idx, len(lines)):
+        line = lines[i]
+        if any(tok in line for tok in error_tokens):
+            clean = line.strip()[:220]
+            if clean not in seen:
+                seen.add(clean)
+                shown.append(clean)
+            if len(shown) >= 20:
+                break
+    if shown:
         log_print("\n--- Key compiler errors ---")
-        for h in hits[:12]:
-            log_print("  " + h[:220])
+        for h in shown:
+            log_print("  " + h)
         log_print("---------------------------")
+
+
+def _try_install_gsplat_wheel(torch_ver: str, cuda_mm: str, env: dict[str, str]) -> bool:
+    """Fast path: try official prebuilt gsplat wheel index matching torch & CUDA."""
+    ver_parts = torch_ver.split("+")[0].split(".")
+    if len(ver_parts) < 2:
+        return False
+    pt_tag = f"pt{ver_parts[0]}{ver_parts[1]}"
+    cu_tag = f"cu{cuda_mm.replace('.', '')}"
+    index_url = f"https://docs.gsplat.studio/whl/{pt_tag}{cu_tag}"
+    log_print(f"  - Checking for prebuilt gsplat wheel ({pt_tag}{cu_tag})...")
+    rc = run_stream(
+        [sys.executable, "-m", "pip", "install", "--only-binary", "gsplat", "gsplat", "--index-url", index_url],
+        env=env,
+    )
+    if rc == 0:
+        check = subprocess.call(
+            [sys.executable, "-c", "import gsplat"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        if check == 0:
+            log_print(f"  [OK] Installed prebuilt gsplat wheel from {index_url}!")
+            return True
+    log_print("  - No matching prebuilt wheel for this PyTorch/CUDA version; building from source.")
+    return False
+
+
+def _patch_gsplat_for_windows_cpp20(gsplat_dir: Path) -> None:
+    """Patch C++17 flags to C++20 across all gsplat build scripts (PyTorch 2.7+ headers require C++20)."""
+    patched_files: list[str] = []
+    targets: list[Path] = []
+    for candidate in (
+        gsplat_dir / "setup.py",
+        gsplat_dir / "pyproject.toml",
+        gsplat_dir / "gsplat" / "cuda" / "build.py",
+        gsplat_dir / "gsplat" / "cuda" / "_backend.py",
+    ):
+        if candidate.exists():
+            targets.append(candidate)
+    # Catch any additional helper .py files under gsplat/cuda
+    cuda_py_dir = gsplat_dir / "gsplat" / "cuda"
+    if cuda_py_dir.exists():
+        for py in cuda_py_dir.glob("*.py"):
+            if py not in targets:
+                targets.append(py)
+
+    for path in targets:
+        try:
+            txt = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        new_txt = re.sub(r"c\+\+17", "c++20", txt, flags=re.IGNORECASE)
+        # Strip GCC-only -Wno-attributes if present inside Windows build flags
+        if "Wno-attributes" in new_txt and path.name in ("setup.py", "build.py", "_backend.py"):
+            new_txt = re.sub(r'["\']-Wno-attributes["\']\s*,?', "", new_txt)
+        if new_txt != txt:
+            path.write_text(new_txt, encoding="utf-8")
+            patched_files.append(str(path.relative_to(gsplat_dir)))
+
+    if patched_files:
+        log_print(f"  [OK] Patched C++17 -> C++20 in: {', '.join(patched_files)}")
+    else:
+        log_print("  [OK] No C++17 flags remaining in gsplat build scripts.")
 
 
 def find_cuda_bin(preferred_mm: str) -> Path | None:
@@ -404,32 +489,74 @@ def main() -> int:
         log_print("  [OK] diso compiled and installed!")
 
     log_print()
-    log_print("  - Building gsplat with C++20 patch (usually 3-8 minutes; streams live)...")
-    gsplat_dir = REPOS_DIR / "gsplat"
-    if not gsplat_dir.exists():
-        rc = run_stream(["git", "clone", "--recursive", "--depth", "1", "https://github.com/nerfstudio-project/gsplat.git", str(gsplat_dir)], env=env)
-        if rc != 0:
-            log_print("[ERROR] Could not clone gsplat repository.")
-            return 1
-    setup_py = gsplat_dir / "setup.py"
-    if setup_py.exists():
-        txt = setup_py.read_text(encoding="utf-8")
-        if "c++17" in txt:
-            setup_py.write_text(txt.replace("c++17", "c++20"), encoding="utf-8")
-            log_print("  [OK] Patched gsplat/setup.py from c++17 to c++20 for PyTorch C++20 headers.")
-    env["MAX_JOBS"] = "4"
-    rc = run_stream([sys.executable, "-m", "pip", "install", "-v", "--no-build-isolation", str(gsplat_dir)], env=env)
-    if rc != 0:
-        print_recent_compiler_errors("Building gsplat")
-        log_print("[ERROR] Building gsplat failed. Full details are in setup_actionmesh4d.log.")
-        return 1
-    log_print("  [OK] gsplat compiled and installed!")
+    gsplat_ok = subprocess.call(
+        [sys.executable, "-c", "import gsplat; import pathlib; p = pathlib.Path(gsplat.__file__).parent; assert any(p.rglob('*.pyd')), 'no compiled pyd'"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    if gsplat_ok == 0:
+        log_print("  [OK] gsplat (with compiled CUDA extension) is already installed - skipping rebuild.")
+    else:
+        run_stream([sys.executable, "-m", "pip", "install", "--quiet", "jaxtyping", "rich", "numpy", "ninja", "nvtx"], env=env)
+
+        installed_gsplat = _try_install_gsplat_wheel(torch.__version__, cuda_mm, env)
+        if not installed_gsplat:
+            log_print("  - Building gsplat with C++20 patch (usually 3-8 minutes; streams live)...")
+            gsplat_dir = REPOS_DIR / "gsplat"
+            if not gsplat_dir.exists():
+                rc = run_stream(["git", "clone", "--recursive", "--depth", "1", "https://github.com/nerfstudio-project/gsplat.git", str(gsplat_dir)], env=env)
+                if rc != 0:
+                    log_print("[ERROR] Could not clone gsplat repository.")
+                    return 1
+            if (gsplat_dir / ".git").exists():
+                run_stream(["git", "submodule", "update", "--init", "--recursive"], env=env, cwd=gsplat_dir)
+
+            # Verify glm submodule header exists
+            glm_hpp = gsplat_dir / "gsplat" / "cuda" / "csrc" / "third_party" / "glm" / "glm" / "glm.hpp"
+            if not glm_hpp.exists():
+                log_print("  [WARN] glm submodule missing - retrying submodule update...")
+                run_stream(["git", "submodule", "sync", "--recursive"], env=env, cwd=gsplat_dir)
+                run_stream(["git", "submodule", "update", "--init", "--recursive", "--force"], env=env, cwd=gsplat_dir)
+
+            _patch_gsplat_for_windows_cpp20(gsplat_dir)
+
+            # Clear stale build artifacts so ninja does not reuse broken C++17 outputs
+            for stale in (gsplat_dir / "build", gsplat_dir / "gsplat.egg-info"):
+                if stale.exists():
+                    shutil.rmtree(stale, ignore_errors=True)
+
+            env["MAX_JOBS"] = "2"
+            env["BUILD_NO_CUDA"] = "0"
+            env["NVCC_FLAGS"] = "--std=c++20"
+            env["FORCE_CUDA"] = "1"
+
+            # Run setup.py build_ext directly so nvcc/cl output streams unbuffered (no pip "No available output.")
+            rc = run_stream([sys.executable, "setup.py", "build_ext", "--inplace"], env=env, cwd=gsplat_dir)
+            if rc != 0:
+                print_recent_compiler_errors("Building gsplat")
+                log_print("[ERROR] Building gsplat failed. Full details are in setup_actionmesh4d.log.")
+                return 1
+
+            # Register editable package without recompiling the already-built .pyd
+            reg_env = dict(env, BUILD_NO_CUDA="1")
+            rc = run_stream([sys.executable, "-m", "pip", "install", "--no-build-isolation", "--no-deps", "-e", str(gsplat_dir)], env=reg_env)
+            if rc != 0:
+                log_print("[ERROR] Registering compiled gsplat package failed. Full details are in setup_actionmesh4d.log.")
+                return 1
+            log_print("  [OK] gsplat compiled and installed!")
 
     log_print()
     log_print("Verifying ActionMesh 4D imports...")
-    rc = run_stream([sys.executable, "-c", "import diso, gsplat; print('[OK] diso and gsplat imported cleanly!')"], env=env)
+    rc = run_stream(
+        [
+            sys.executable,
+            "-c",
+            "import diso, gsplat, pathlib; p = pathlib.Path(gsplat.__file__).parent; pyds = list(p.rglob('*.pyd')); assert pyds, 'gsplat compiled .pyd missing'; print('[OK] diso and gsplat ready! CUDA extension:', pyds[0].name)",
+        ],
+        env=env,
+    )
     if rc != 0:
-        log_print("[ERROR] diso or gsplat failed to import.")
+        log_print("[ERROR] diso or gsplat failed to verify.")
         return 1
 
     log_print()
