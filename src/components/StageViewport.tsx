@@ -22,8 +22,16 @@ import type {
   SolverSettings,
 } from '../types/mocap';
 
+export interface Mesh4dInfo {
+  name: string;
+  duration: number;
+  clipCount: number;
+}
+
 export interface StageViewportHandle {
   loadRigFile: (file: File | Blob, fileName?: string, assetId?: string) => Promise<void>;
+  loadMesh4dFile: (file: File | Blob, fileName?: string) => Promise<void>;
+  clearMesh4d: () => void;
   resetToStudioRig: () => void;
   updateBoneMapping: (mapping: BoneMapping) => void;
   recalibrateRestPose: () => void;
@@ -35,6 +43,8 @@ interface StageViewportProps {
   activeTake: MotionTake | null;
   compareTake: MotionTake | null;
   compareMode: CompareMode;
+  mesh4dVisible?: boolean;
+  mesh4dSideBySide?: boolean;
   isPlaying: boolean;
   isLooping: boolean;
   playbackSpeed: number;
@@ -54,6 +64,7 @@ interface StageViewportProps {
   onPlaybackEnd: () => void;
   onRigLoaded: (info: RigInfo, mapping: BoneMapping) => void;
   onRigError: (msg: string) => void;
+  onMesh4dLoaded?: (info: Mesh4dInfo | null) => void;
   viewportHandleRef: React.MutableRefObject<StageViewportHandle | null>;
 }
 
@@ -159,6 +170,8 @@ export function StageViewport({
   activeTake,
   compareTake,
   compareMode,
+  mesh4dVisible = true,
+  mesh4dSideBySide = true,
   isPlaying,
   isLooping,
   playbackSpeed,
@@ -178,6 +191,7 @@ export function StageViewport({
   onPlaybackEnd,
   onRigLoaded,
   onRigError,
+  onMesh4dLoaded,
   viewportHandleRef,
 }: StageViewportProps) {
   const mountRef = useRef<HTMLDivElement | null>(null);
@@ -188,6 +202,8 @@ export function StageViewport({
     activeTake,
     compareTake,
     compareMode,
+    mesh4dVisible,
+    mesh4dSideBySide,
     isPlaying,
     isLooping,
     playbackSpeed,
@@ -200,11 +216,14 @@ export function StageViewport({
     onPlaybackEnd,
     onRigLoaded,
     onRigError,
+    onMesh4dLoaded,
   });
   propsRef.current = {
     activeTake,
     compareTake,
     compareMode,
+    mesh4dVisible,
+    mesh4dSideBySide,
     isPlaying,
     isLooping,
     playbackSpeed,
@@ -217,6 +236,7 @@ export function StageViewport({
     onPlaybackEnd,
     onRigLoaded,
     onRigError,
+    onMesh4dLoaded,
   };
 
   const cameraGoalRef = useRef<{ pos: THREE.Vector3; target: THREE.Vector3; active: boolean }>({
@@ -439,6 +459,30 @@ export function StageViewport({
     compareHost.visible = false;
     scene.add(compareHost);
     compareHostRef.current = compareHost;
+
+    // ActionMesh v2 4D animated mesh preview host (GLB/GLTF)
+    const mesh4dHost = new THREE.Group();
+    mesh4dHost.name = 'Mesh4dPreviewHost';
+    mesh4dHost.visible = false;
+    scene.add(mesh4dHost);
+    let mesh4dRoot: THREE.Object3D | null = null;
+    let mesh4dMixer: THREE.AnimationMixer | null = null;
+    let mesh4dClipDuration = 0;
+
+    const clearMesh4dInternal = () => {
+      if (mesh4dMixer) {
+        mesh4dMixer.stopAllAction();
+        mesh4dMixer = null;
+      }
+      mesh4dClipDuration = 0;
+      if (mesh4dRoot) {
+        mesh4dHost.remove(mesh4dRoot);
+        disposeObjectTree(mesh4dRoot);
+        mesh4dRoot = null;
+      }
+      mesh4dHost.visible = false;
+      propsRef.current.onMesh4dLoaded?.(null);
+    };
 
     // Template metadata so we can rebuild a matching comparison twin whenever Compare Mode turns on
     let currentRigFormat: 'procedural' | 'glb' | 'fbx' = 'procedural';
@@ -692,6 +736,71 @@ export function StageViewport({
           throw new Error(errMsg);
         }
       },
+      loadMesh4dFile: async (file: File | Blob, fileName?: string) => {
+        const resolvedName = fileName || (file instanceof File ? file.name : 'actionmesh_4d.glb');
+        const ext = resolvedName.split('.').pop()?.toLowerCase() || '';
+        if (ext !== 'glb' && ext !== 'gltf') {
+          const errMsg = '4D Mesh preview supports .glb or .gltf files exported by ActionMesh v2.';
+          propsRef.current.onRigError(errMsg);
+          throw new Error(errMsg);
+        }
+        const buffer = await file.arrayBuffer();
+        await new Promise<void>((resolve, reject) => {
+          gltfLoader.parse(
+            buffer,
+            '',
+            (gltf) => {
+              clearMesh4dInternal();
+              const root = gltf.scene;
+              root.traverse((obj) => {
+                const m = obj as THREE.Mesh;
+                if (m.isMesh) {
+                  m.castShadow = !isSoftwareGl;
+                  m.receiveShadow = !isSoftwareGl;
+                }
+              });
+
+              // Normalize height to ~1.72m and place base cleanly on floor y=0
+              const box = new THREE.Box3().setFromObject(root);
+              const size = new THREE.Vector3();
+              const center = new THREE.Vector3();
+              box.getSize(size);
+              box.getCenter(center);
+              const scale = size.y > 0.001 ? 1.72 / size.y : 1;
+              root.scale.setScalar(scale);
+              root.position.set(-center.x * scale, -box.min.y * scale, -center.z * scale);
+
+              mesh4dHost.add(root);
+              mesh4dRoot = root;
+
+              let clipDuration = 0;
+              if (gltf.animations && gltf.animations.length > 0) {
+                const mixer = new THREE.AnimationMixer(root);
+                gltf.animations.forEach((clip) => {
+                  const action = mixer.clipAction(clip);
+                  action.play();
+                  clipDuration = Math.max(clipDuration, clip.duration);
+                });
+                mixer.setTime(0);
+                mesh4dMixer = mixer;
+                mesh4dClipDuration = clipDuration;
+              }
+
+              mesh4dHost.visible = Boolean(propsRef.current.mesh4dVisible ?? true);
+              propsRef.current.onMesh4dLoaded?.({
+                name: resolvedName,
+                duration: clipDuration,
+                clipCount: gltf.animations?.length ?? 0,
+              });
+              resolve();
+            },
+            (err) => reject(err)
+          );
+        });
+      },
+      clearMesh4d: () => {
+        clearMesh4dInternal();
+      },
       resetToStudioRig: () => {
         loadDefaultStudioRig();
       },
@@ -809,12 +918,24 @@ export function StageViewport({
 
       controls.update();
 
-      // Smooth host X separation for Side-by-Side vs centered Ghost/Solo
-      const isCompareActive = cMode !== 'off' && Boolean(cTake) && !live;
-      const targetPrimaryX = isCompareActive && cMode === 'side-by-side' ? -0.68 : 0;
+      // Smooth host X separation for Side-by-Side Engine Compare OR 4D Mesh Preview
+      const show4d = Boolean(mesh4dRoot && propsRef.current.mesh4dVisible);
+      const side4d = show4d && Boolean(propsRef.current.mesh4dSideBySide);
+      mesh4dHost.visible = show4d;
+      const isCompareActive = cMode !== 'off' && Boolean(cTake) && !live && !side4d;
+      const targetPrimaryX = side4d ? -0.78 : isCompareActive && cMode === 'side-by-side' ? -0.68 : 0;
       const targetCompareX = isCompareActive && cMode === 'side-by-side' ? 0.68 : 0;
+      const target4dX = side4d ? 0.78 : 0;
       characterHost.position.x = THREE.MathUtils.damp(characterHost.position.x, targetPrimaryX, 10, dt);
       compareHost.position.x = THREE.MathUtils.damp(compareHost.position.x, targetCompareX, 10, dt);
+      mesh4dHost.position.x = THREE.MathUtils.damp(mesh4dHost.position.x, target4dX, 10, dt);
+
+      // Sync ActionMesh v2 4D mesh animation mixer deterministically with timeline clock
+      if (show4d && mesh4dMixer && mesh4dClipDuration > 0.001) {
+        const rawT = Math.max(0, currentTimeRef.current);
+        const mTime = looping ? rawT % mesh4dClipDuration : Math.min(rawT, mesh4dClipDuration);
+        mesh4dMixer.setTime(mTime);
+      }
 
       // Apply live webcam pose OR playback take pose onto primary (& optional compare) skeleton
       const solver = solverRef.current;

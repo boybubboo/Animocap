@@ -29,7 +29,8 @@ End If
 bridgeUp = (shell.Run("cmd /c netstat -ano | findstr "":8765 "" | findstr ""LISTENING""", 0, True) = 0)
 If Not bridgeUp Then
     shell.Environment("PROCESS")("ACTIONMESH_BOOTSTRAPPED") = "1"
-    cmdBridge = "cmd /c """"" & venvPy & """ """ & rootDir & "\local_bridge\actionrig_dual_bridge.py"" > """ & bridgeLog & """ 2>&1"""
+    shell.Environment("PROCESS")("PYTHONUNBUFFERED") = "1"
+    cmdBridge = "cmd /c """"" & venvPy & """ -u """ & rootDir & "\local_bridge\actionrig_dual_bridge.py"" > """ & bridgeLog & """ 2>&1"""
     shell.Run cmdBridge, 0, False
 End If
 

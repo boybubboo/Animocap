@@ -260,6 +260,7 @@ export interface CudaServerStatus {
   diagnostics?: {
     pythonVersion?: string;
     gitAvailable?: boolean;
+    hfAuthConfigured?: boolean;
     gnmPkgInstalled?: boolean;
     actionMeshRepoPresent?: boolean;
     actionMeshCudaOps?: boolean;

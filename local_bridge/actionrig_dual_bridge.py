@@ -14,6 +14,7 @@ First run automatically:
   - Launches http://127.0.0.1:8765 so http://localhost:3000 auto-connects
 """
 
+import json
 import os
 import shutil
 import subprocess
@@ -222,9 +223,13 @@ def get_bridge_diagnostics() -> dict:
     else:
         am_reason = "Repo & CUDA ops ready · click Download to cache weights"
 
+    hf_token_file = Path.home() / ".cache" / "huggingface" / "token"
+    hf_auth = bool(os.environ.get("HF_TOKEN") or hf_token_file.exists())
+
     return {
         "python_version": py_ver,
         "git_available": git_ok,
+        "hf_auth_configured": hf_auth,
         "gnm_pkg_installed": gnm_pkg,
         "actionmesh_repo_present": am_repo,
         "actionmesh_cuda_ops": am_ops,
@@ -365,6 +370,43 @@ def get_installed_model_flags() -> dict[str, bool]:
     return {"gnm_v4": gnm_ready, "actionmesh_v2": am_ready}
 
 
+DOWNLOAD_STATE: dict = {
+    "active": False,
+    "model_id": None,
+    "label": None,
+    "target_dir": None,
+    "message": None,
+}
+
+
+def _folder_size_mb(path: Path) -> float:
+    if not path.exists():
+        return 0.0
+    total = 0
+    for f in path.rglob("*"):
+        if f.is_file():
+            try:
+                total += f.stat().st_size
+            except OSError:
+                pass
+    return round(total / (1024 * 1024), 1)
+
+
+def _resolve_hf_token() -> str | None:
+    tok = os.environ.get("HF_TOKEN", "").strip()
+    if tok:
+        return tok
+    token_file = Path.home() / ".cache" / "huggingface" / "token"
+    if token_file.exists():
+        try:
+            cached = token_file.read_text(encoding="utf-8").strip()
+            if cached:
+                return cached
+        except OSError:
+            pass
+    return None
+
+
 def download_full_model_weights(model_id: str) -> tuple[bool, str]:
     from huggingface_hub import snapshot_download
 
@@ -378,27 +420,68 @@ def download_full_model_weights(model_id: str) -> tuple[bool, str]:
     if model_id in ("meta-actionmesh-v2", "actionmesh", "all"):
         targets.append(("Meta ActionMesh v2", "facebook/ActionMeshV2", MODELS_DIR / "meta_actionmesh_v2"))
 
+    hf_token = _resolve_hf_token()
+    if hf_token:
+        print("[ActionRig Models] Using local HF_TOKEN for faster parallel downloads (max_workers=8).")
+    else:
+        print("[ActionRig Models] No HF_TOKEN detected — using parallel guest downloads (max_workers=8).")
+
     downloaded = []
     notes = []
-    for label, repo_id, dest in targets:
-        print(f"[ActionRig Models] Downloading {label} ({repo_id}) -> {dest} ...")
-        try:
-            snapshot_download(repo_id=repo_id, local_dir=str(dest))
-            downloaded.append(label)
-            print(f"[ActionRig Models] {label} downloaded cleanly.")
-        except Exception as exc:
-            notes.append(f"{label}: {exc}")
-            print(f"[ActionRig Models] Notice for {label}: {exc}")
+    DOWNLOAD_STATE["active"] = True
+    DOWNLOAD_STATE["model_id"] = model_id
+    try:
+        for label, repo_id, dest in targets:
+            DOWNLOAD_STATE["label"] = label
+            DOWNLOAD_STATE["target_dir"] = str(dest)
+            DOWNLOAD_STATE["message"] = f"Downloading {label}..."
+            print(f"[ActionRig Models] Downloading {label} ({repo_id}) -> {dest} ...", flush=True)
+            try:
+                snapshot_download(
+                    repo_id=repo_id,
+                    local_dir=str(dest),
+                    max_workers=8,
+                    token=hf_token,
+                )
+                downloaded.append(label)
+                print(f"[ActionRig Models] {label} downloaded cleanly.", flush=True)
+            except Exception as exc:
+                notes.append(f"{label}: {exc}")
+                print(f"[ActionRig Models] Notice for {label}: {exc}", flush=True)
+    finally:
+        DOWNLOAD_STATE["active"] = False
+        DOWNLOAD_STATE["label"] = None
+        DOWNLOAD_STATE["target_dir"] = None
 
     if downloaded and not notes:
-        return True, f"Downloaded full weights: {', '.join(downloaded)}"
+        msg = f"Downloaded full weights: {', '.join(downloaded)}"
+        DOWNLOAD_STATE["message"] = msg
+        return True, msg
     if downloaded:
-        return True, f"Downloaded {', '.join(downloaded)}. Notes: {'; '.join(notes)}"
-    return False, "; ".join(notes) or "No matching model target."
+        msg = f"Downloaded {', '.join(downloaded)}. Notes: {'; '.join(notes)}"
+        DOWNLOAD_STATE["message"] = msg
+        return True, msg
+    msg = "; ".join(notes) or "No matching model target."
+    DOWNLOAD_STATE["message"] = msg
+    return False, msg
+
+
+@app.get("/api/models/download-status")
+def api_download_status():
+    target = DOWNLOAD_STATE.get("target_dir")
+    mb = _folder_size_mb(Path(target)) if target else _folder_size_mb(MODELS_DIR)
+    return {
+        "active": bool(DOWNLOAD_STATE.get("active")),
+        "model_id": DOWNLOAD_STATE.get("model_id"),
+        "label": DOWNLOAD_STATE.get("label"),
+        "mb_downloaded": mb,
+        "message": DOWNLOAD_STATE.get("message"),
+        "hf_auth_configured": bool(_resolve_hf_token()),
+    }
 
 
 @app.post("/api/models/download")
-async def api_download_models(model_id: str = Form("google-gnm-v4")):
+def api_download_models(model_id: str = Form("google-gnm-v4")):
     ok, msg = download_full_model_weights(model_id)
     return {
         "ok": ok,
@@ -590,6 +673,59 @@ async def reconstruct_actionmesh(
     finally:
         if os.path.exists(tmp_path):
             os.remove(tmp_path)
+
+
+@app.post("/api/actionmesh-v2/generate-4d")
+async def generate_actionmesh_4d(
+    video: UploadFile = File(...),
+    low_vram: str = Form("true"),
+):
+    diag = get_bridge_diagnostics()
+    script_path = _actionmesh_script_path()
+    if not (diag["actionmesh_repo_present"] and diag["actionmesh_cuda_ops"] and script_path.exists()):
+        return Response(
+            content=json.dumps({"error": diag["actionmesh_reason"]}),
+            status_code=400,
+            media_type="application/json",
+        )
+
+    out_dir = Path(tempfile.mkdtemp(prefix="actionmesh4d_"))
+    tmp_video = out_dir / "input.mp4"
+    try:
+        tmp_video.write_bytes(await video.read())
+        cmd = [
+            sys.executable,
+            str(script_path),
+            "--input",
+            str(tmp_video),
+            "--output",
+            str(out_dir / "result"),
+        ]
+        if low_vram.lower() == "true":
+            cmd.append("--low_vram")
+        proc = subprocess.run(cmd, cwd=str(script_path.parent.parent), capture_output=True, text=True)
+        if proc.returncode != 0:
+            err_tail = (proc.stderr or proc.stdout or "ActionMeshV2 inference failed.")[-500:]
+            return Response(
+                content=json.dumps({"error": err_tail}),
+                status_code=500,
+                media_type="application/json",
+            )
+        glbs = sorted((out_dir / "result").rglob("*.glb"))
+        if not glbs:
+            return Response(
+                content=json.dumps({"error": "ActionMeshV2 finished but produced no .glb mesh file."}),
+                status_code=500,
+                media_type="application/json",
+            )
+        data = glbs[0].read_bytes()
+        return Response(
+            content=data,
+            media_type="model/gltf-binary",
+            headers={"Content-Disposition": 'attachment; filename="actionmesh_4d.glb"'},
+        )
+    finally:
+        shutil.rmtree(out_dir, ignore_errors=True)
 
 
 @app.post("/api/google-gnm/reconstruct")

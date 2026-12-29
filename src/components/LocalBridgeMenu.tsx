@@ -68,6 +68,37 @@ export function LocalBridgeMenu({
   const amInstalled = Boolean(cudaStatus.installedModels?.actionMeshV2);
   const gnmInstalled = Boolean(cudaStatus.installedModels?.gnmV4);
   const diag = cudaStatus.diagnostics;
+  const [dlProgress, setDlProgress] = useState<{ active: boolean; label: string | null; mb: number } | null>(null);
+
+  useEffect(() => {
+    if (!open || !cudaStatus.connected || downloadingModelId === null) {
+      setDlProgress(null);
+      return;
+    }
+    let cancelled = false;
+    const poll = async () => {
+      try {
+        const cleanUrl = endpoint.trim().replace(/\/+$/, '');
+        const res = await fetch(`${cleanUrl}/api/models/download-status`, { cache: 'no-store' });
+        if (!res.ok || cancelled) return;
+        const data = await res.json();
+        if (cancelled) return;
+        setDlProgress({
+          active: Boolean(data.active),
+          label: data.label || null,
+          mb: typeof data.mb_downloaded === 'number' ? data.mb_downloaded : 0,
+        });
+      } catch {
+        // ignore transient poll errors while bridge downloads
+      }
+    };
+    poll();
+    const timer = window.setInterval(poll, 1800);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [open, cudaStatus.connected, downloadingModelId, endpoint]);
 
   return (
     <div ref={rootRef} className="relative inline-flex items-center">
@@ -102,9 +133,19 @@ export function LocalBridgeMenu({
               </div>
               <p className="mt-1 text-[11px] text-slate-400 truncate font-mono-tabular">
                 {isConnected
-                  ? `${cudaStatus.gpuName || 'CUDA GPU'}${cudaStatus.vramGb ? ` · ${cudaStatus.vramGb} GB` : ''}${cudaStatus.latencyMs ? ` · ${cudaStatus.latencyMs} ms` : ''}${diag?.pythonVersion ? ` · Py ${diag.pythonVersion}` : ''}`
+                  ? `${cudaStatus.gpuName || 'CUDA GPU'}${cudaStatus.vramGb ? ` · ${cudaStatus.vramGb} GB` : ''}${diag?.pythonVersion ? ` · Py ${diag.pythonVersion}` : ''}`
                   : endpoint}
               </p>
+              {isConnected && diag && (
+                <p className={`mt-0.5 text-[10px] font-mono-tabular ${diag.hfAuthConfigured ? 'text-emerald-400' : 'text-slate-500'}`}>
+                  {diag.hfAuthConfigured ? 'HuggingFace: Fast Auth Active' : 'HuggingFace: Guest (run Optional_Set_HF_Token once for faster pulls)'}
+                </p>
+              )}
+              {dlProgress?.active && (
+                <p className="mt-1 text-[10px] font-mono-tabular text-cyan-300">
+                  Pulling {dlProgress.label || 'weights'} · {dlProgress.mb.toFixed(1)} MB cached
+                </p>
+              )}
             </div>
           </div>
 

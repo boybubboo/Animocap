@@ -1,6 +1,7 @@
 import { useRef, useState } from 'react';
 import {
   AlertCircle,
+  Box,
   Camera,
   Check,
   CheckCircle2,
@@ -44,7 +45,7 @@ import {
   type UploadedAssetMeta,
 } from '../types/mocap';
 
-export type DockTab = 'capture' | 'character' | 'files' | 'solver' | 'export';
+export type DockTab = 'capture' | 'character' | 'mesh4d' | 'files' | 'solver' | 'export';
 
 interface ControlDockProps {
   collapsed: boolean;
@@ -122,6 +123,17 @@ interface ControlDockProps {
   onLoadStoredAsset: (assetId: string) => void;
   onDeleteUploadedAsset: (assetId: string) => void;
   onPurgeAllAssets: () => void;
+
+  // ActionMesh v2 4D Mesh Preview
+  mesh4dInfo: { name: string; duration: number; clipCount: number } | null;
+  mesh4dVisible: boolean;
+  mesh4dSideBySide: boolean;
+  isGenerating4d: boolean;
+  onLoadMesh4dFile: (file: File) => void;
+  onGenerateActionMesh4d: () => void;
+  onToggleMesh4dVisible: () => void;
+  onToggleMesh4dSideBySide: () => void;
+  onClearMesh4d: () => void;
 }
 
 export function ControlDock(props: ControlDockProps) {
@@ -187,10 +199,20 @@ export function ControlDock(props: ControlDockProps) {
     onLoadStoredAsset,
     onDeleteUploadedAsset,
     onPurgeAllAssets,
+    mesh4dInfo,
+    mesh4dVisible,
+    mesh4dSideBySide,
+    isGenerating4d,
+    onLoadMesh4dFile,
+    onGenerateActionMesh4d,
+    onToggleMesh4dVisible,
+    onToggleMesh4dSideBySide,
+    onClearMesh4d,
   } = props;
 
   const videoInputRef = useRef<HTMLInputElement | null>(null);
   const rigInputRef = useRef<HTMLInputElement | null>(null);
+  const mesh4dInputRef = useRef<HTMLInputElement | null>(null);
   const [showBoneMapper, setShowBoneMapper] = useState(false);
   const [showCudaSetup, setShowCudaSetup] = useState(false);
   const [copiedCmd, setCopiedCmd] = useState(false);
@@ -294,6 +316,17 @@ export function ControlDock(props: ControlDockProps) {
           e.target.value = '';
         }}
       />
+      <input
+        ref={mesh4dInputRef}
+        type="file"
+        accept=".glb,.gltf"
+        className="hidden"
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          if (file) onLoadMesh4dFile(file);
+          e.target.value = '';
+        }}
+      />
 
       {/* Collapse / Expand & Rig Wings Handles */}
       <div className="flex justify-center gap-1.5">
@@ -331,6 +364,7 @@ export function ControlDock(props: ControlDockProps) {
               [
                 { id: 'capture', label: 'Capture & Video', icon: Video },
                 { id: 'character', label: 'Rigged Character', icon: User },
+                { id: 'mesh4d', label: mesh4dInfo ? '4D Mesh •' : '4D Mesh', icon: Box },
                 {
                   id: 'files',
                   label: uploadedAssets.length > 0 ? `Files (${uploadedAssets.length})` : 'Files',
@@ -1500,6 +1534,103 @@ export function ControlDock(props: ControlDockProps) {
               <p className="text-xs text-slate-400">
                 Bakes every retargeted bone track into an optimized <span className="text-slate-200">THREE.AnimationClip</span> and embeds it cleanly into your rigged <span className="text-slate-200">.glb</span>, or exports <span className="text-slate-200">.bvh</span> for FBX pipelines in Blender, Maya, and Unreal Engine.
               </p>
+            </div>
+          )}
+
+          {/* TAB: 4D MESH PREVIEW (META ACTIONMESH V2) */}
+          {activeTab === 'mesh4d' && (
+            <div className="space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2.5">
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => mesh4dInputRef.current?.click()}
+                    className="flex items-center gap-2 rounded-lg bg-amber-500 px-3.5 py-2 text-xs font-semibold text-slate-950 hover:bg-amber-400 transition-colors whitespace-nowrap shrink-0"
+                  >
+                    <Upload className="w-3.5 h-3.5" />
+                    <span>Load 4D Mesh (.glb)</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={onGenerateActionMesh4d}
+                    disabled={
+                      isGenerating4d ||
+                      !activeTake?.videoBlob ||
+                      !cudaStatus.connected ||
+                      !(
+                        cudaStatus.diagnostics?.actionMeshRepoPresent &&
+                        cudaStatus.diagnostics?.actionMeshCudaOps
+                      )
+                    }
+                    className="flex items-center gap-1.5 rounded-lg border border-slate-700 bg-[#151a23] px-3 py-2 text-xs font-medium text-slate-200 hover:text-white disabled:opacity-45 transition-colors whitespace-nowrap shrink-0"
+                    title="Run Meta ActionMesh v2 inference/video_to_4d.py on the active take's video"
+                  >
+                    {isGenerating4d ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Box className="w-3.5 h-3.5" />
+                    )}
+                    <span>{isGenerating4d ? 'Generating 4D…' : 'Generate via ActionMesh v2'}</span>
+                  </button>
+                </div>
+
+                {mesh4dInfo && (
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={onToggleMesh4dVisible}
+                      className={`rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                        mesh4dVisible
+                          ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
+                          : 'border-slate-700 bg-[#151a23] text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      {mesh4dVisible ? 'Visible' : 'Hidden'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={onToggleMesh4dSideBySide}
+                      className={`rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                        mesh4dSideBySide
+                          ? 'border-amber-500/40 bg-amber-500/15 text-amber-300'
+                          : 'border-slate-700 bg-[#151a23] text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      {mesh4dSideBySide ? 'Beside Rig' : 'Overlap Rig'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={onClearMesh4d}
+                      aria-label="Clear 4D mesh"
+                      className="rounded-lg border border-slate-700 bg-[#151a23] p-1.5 text-slate-400 hover:text-red-300 transition-colors"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              {mesh4dInfo ? (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800 bg-[#12161e] px-3 py-2 text-xs">
+                  <span className="font-medium text-slate-200 truncate max-w-[340px]">{mesh4dInfo.name}</span>
+                  <span className="font-mono-tabular text-slate-400">
+                    {mesh4dInfo.clipCount > 0
+                      ? `${mesh4dInfo.clipCount} clip · ${mesh4dInfo.duration.toFixed(2)}s · synced to Timeline`
+                      : 'Static mesh (no animation clip)'}
+                  </span>
+                </div>
+              ) : (
+                <div className="rounded-lg border border-slate-800/90 bg-[#12161e] px-3 py-2.5 text-xs text-slate-400 leading-relaxed">
+                  Preview any animated <span className="text-slate-200">.glb / .gltf</span> generated by{' '}
+                  <span className="text-slate-200">Meta ActionMesh v2</span> right beside your rigged character, synced directly to the bottom Timeline.
+                  {cudaStatus.connected && cudaStatus.diagnostics?.actionMeshReason && (
+                    <span className="block mt-1 text-[11px] font-mono-tabular text-amber-300/90">
+                      Local bridge: {cudaStatus.diagnostics.actionMeshReason}
+                    </span>
+                  )}
+                </div>
+              )}
             </div>
           )}
         </div>

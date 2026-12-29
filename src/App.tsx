@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { StageViewport, type StageViewportHandle } from './components/StageViewport';
+import { StageViewport, type Mesh4dInfo, type StageViewportHandle } from './components/StageViewport';
 import { ActingMonitor } from './components/ActingMonitor';
 import { FaceMonitor } from './components/FaceMonitor';
 import { CompareBar } from './components/CompareBar';
@@ -14,6 +14,7 @@ import {
   applyTemporalConsistencyPass,
   checkCudaBridgeServer,
   computeReferenceScreenHip,
+  generateActionMesh4dGlb,
   generateActionMeshServerScript,
   generateFullModelDownloaderScript,
   GpuPoseTracker,
@@ -125,6 +126,12 @@ export default function App() {
   const [compareMode, setCompareMode] = useState<CompareMode>('off');
   const [compareTakeId, setCompareTakeId] = useState<string | null>(null);
   const compareDeltaCmRef = useRef<number | null>(null);
+
+  // ActionMesh v2 4D Mesh Preview State
+  const [mesh4dInfo, setMesh4dInfo] = useState<Mesh4dInfo | null>(null);
+  const [mesh4dVisible, setMesh4dVisible] = useState(true);
+  const [mesh4dSideBySide, setMesh4dSideBySide] = useState(true);
+  const [isGenerating4d, setIsGenerating4d] = useState(false);
 
   const [cudaStatus, setCudaStatus] = useState<CudaServerStatus>({
     connected: false,
@@ -1214,6 +1221,53 @@ export default function App() {
     [cudaStatus.connected, showNotice, solverSettings.cudaEndpoint]
   );
 
+  const handleLoadMesh4dFile = useCallback(
+    async (file: File) => {
+      try {
+        await viewportHandleRef.current?.loadMesh4dFile(file, file.name);
+        setMesh4dVisible(true);
+        setMesh4dSideBySide(true);
+        setIsPlaying(false);
+        showNotice('info', `Loaded 4D mesh preview: ${file.name}`);
+      } catch (err) {
+        showNotice(
+          'error',
+          err instanceof Error ? `Could not load 4D mesh: ${err.message}` : 'Could not load 4D mesh file.'
+        );
+      }
+    },
+    [showNotice]
+  );
+
+  const handleGenerateActionMesh4d = useCallback(async () => {
+    if (!activeTake?.videoBlob) {
+      showNotice('error', 'Load or record a video take first to generate an ActionMesh v2 4D mesh.');
+      return;
+    }
+    setIsGenerating4d(true);
+    showNotice('info', 'Running Meta ActionMesh v2 video_to_4d.py on your local GPU…');
+    try {
+      const glbBlob = await generateActionMesh4dGlb(solverSettings.cudaEndpoint, activeTake.videoBlob, true);
+      await viewportHandleRef.current?.loadMesh4dFile(glbBlob, `${activeTake.name}_actionmesh4d.glb`);
+      setMesh4dVisible(true);
+      setMesh4dSideBySide(true);
+      setIsPlaying(false);
+      showNotice('info', 'Generated and loaded ActionMesh v2 4D mesh beside your rigged character.');
+    } catch (err) {
+      showNotice(
+        'error',
+        err instanceof Error ? err.message : 'ActionMesh v2 4D generation failed.'
+      );
+    } finally {
+      setIsGenerating4d(false);
+    }
+  }, [activeTake, showNotice, solverSettings.cudaEndpoint]);
+
+  const handleClearMesh4d = useCallback(() => {
+    viewportHandleRef.current?.clearMesh4d();
+    setMesh4dInfo(null);
+  }, []);
+
   // ============================================================================
   // Rig Structure, Per-Bone Offsets & Still-Pose Calibration
   // ============================================================================
@@ -1454,6 +1508,8 @@ export default function App() {
         activeTake={activeTake}
         compareTake={compareTake}
         compareMode={compareMode}
+        mesh4dVisible={mesh4dVisible}
+        mesh4dSideBySide={mesh4dSideBySide}
         isPlaying={isPlaying}
         isLooping={isLooping}
         playbackSpeed={playbackSpeed}
@@ -1476,6 +1532,7 @@ export default function App() {
           setBoneMapping(mapping);
         }}
         onRigError={(msg) => showNotice('error', msg)}
+        onMesh4dLoaded={setMesh4dInfo}
         viewportHandleRef={viewportHandleRef}
       />
 
@@ -1783,6 +1840,15 @@ export default function App() {
         onLoadStoredAsset={handleLoadStoredAsset}
         onDeleteUploadedAsset={handleDeleteUploadedAsset}
         onPurgeAllAssets={handlePurgeAllAssets}
+        mesh4dInfo={mesh4dInfo}
+        mesh4dVisible={mesh4dVisible}
+        mesh4dSideBySide={mesh4dSideBySide}
+        isGenerating4d={isGenerating4d}
+        onLoadMesh4dFile={handleLoadMesh4dFile}
+        onGenerateActionMesh4d={handleGenerateActionMesh4d}
+        onToggleMesh4dVisible={() => setMesh4dVisible((v) => !v)}
+        onToggleMesh4dSideBySide={() => setMesh4dSideBySide((s) => !s)}
+        onClearMesh4d={handleClearMesh4d}
       />
 
       <TimelineTransport

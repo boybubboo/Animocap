@@ -1336,6 +1336,7 @@ export async function checkCudaBridgeServer(endpoint: string): Promise<CudaServe
         ? {
             pythonVersion: data.diagnostics.python_version,
             gitAvailable: Boolean(data.diagnostics.git_available),
+            hfAuthConfigured: Boolean(data.diagnostics.hf_auth_configured),
             gnmPkgInstalled: Boolean(data.diagnostics.gnm_pkg_installed),
             actionMeshRepoPresent: Boolean(data.diagnostics.actionmesh_repo_present),
             actionMeshCudaOps: Boolean(data.diagnostics.actionmesh_cuda_ops),
@@ -1396,6 +1397,33 @@ export async function requestCudaBridgeShutdown(endpoint: string): Promise<boole
     window.clearTimeout(timeout);
     return false;
   }
+}
+
+export async function generateActionMesh4dGlb(
+  endpoint: string,
+  videoBlob: Blob,
+  lowVram = true
+): Promise<Blob> {
+  const cleanUrl = endpoint.trim().replace(/\/+$/, '');
+  const form = new FormData();
+  form.append('video', videoBlob, 'acting_take.webm');
+  form.append('low_vram', String(lowVram));
+  const res = await fetch(`${cleanUrl}/api/actionmesh-v2/generate-4d`, {
+    method: 'POST',
+    body: form,
+  });
+  if (!res.ok) {
+    let msg = `HTTP ${res.status}`;
+    try {
+      const data = await res.json();
+      if (data?.error) msg = String(data.error);
+    } catch {
+      const text = await res.text().catch(() => '');
+      if (text) msg = text;
+    }
+    throw new Error(msg);
+  }
+  return res.blob();
 }
 
 export async function requestCudaModelDownload(
