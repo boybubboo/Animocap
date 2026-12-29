@@ -391,17 +391,34 @@ def main() -> int:
     # [6/6] Compile diso and gsplat
     log_print()
     log_print(f"[6/6] Compiling CUDA extensions: diso and gsplat (arch {gpu_arch})...")
-    log_print("  - Building diso (usually 1-3 minutes)...")
-    rc = run_stream([sys.executable, "-m", "pip", "install", "diso", "--no-build-isolation"], env=env)
-    if rc != 0:
-        print_recent_compiler_errors("Building diso")
-        log_print("[ERROR] Building diso failed. Full details are in setup_actionmesh4d.log.")
-        return 1
-    log_print("  [OK] diso compiled and installed!")
+    diso_check = subprocess.call([sys.executable, "-c", "import diso"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if diso_check == 0:
+        log_print("  [OK] diso is already installed - skipping rebuild.")
+    else:
+        log_print("  - Building diso (usually 1-3 minutes)...")
+        rc = run_stream([sys.executable, "-m", "pip", "install", "diso", "--no-build-isolation"], env=env)
+        if rc != 0:
+            print_recent_compiler_errors("Building diso")
+            log_print("[ERROR] Building diso failed. Full details are in setup_actionmesh4d.log.")
+            return 1
+        log_print("  [OK] diso compiled and installed!")
 
     log_print()
-    log_print("  - Building gsplat (usually 3-8 minutes)...")
-    rc = run_stream([sys.executable, "-m", "pip", "install", "gsplat", "--no-binary", "gsplat", "--no-build-isolation"], env=env)
+    log_print("  - Building gsplat with C++20 patch (usually 3-8 minutes; streams live)...")
+    gsplat_dir = REPOS_DIR / "gsplat"
+    if not gsplat_dir.exists():
+        rc = run_stream(["git", "clone", "--recursive", "--depth", "1", "https://github.com/nerfstudio-project/gsplat.git", str(gsplat_dir)], env=env)
+        if rc != 0:
+            log_print("[ERROR] Could not clone gsplat repository.")
+            return 1
+    setup_py = gsplat_dir / "setup.py"
+    if setup_py.exists():
+        txt = setup_py.read_text(encoding="utf-8")
+        if "c++17" in txt:
+            setup_py.write_text(txt.replace("c++17", "c++20"), encoding="utf-8")
+            log_print("  [OK] Patched gsplat/setup.py from c++17 to c++20 for PyTorch C++20 headers.")
+    env["MAX_JOBS"] = "4"
+    rc = run_stream([sys.executable, "-m", "pip", "install", "-v", "--no-build-isolation", str(gsplat_dir)], env=env)
     if rc != 0:
         print_recent_compiler_errors("Building gsplat")
         log_print("[ERROR] Building gsplat failed. Full details are in setup_actionmesh4d.log.")
