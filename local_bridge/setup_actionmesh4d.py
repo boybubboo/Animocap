@@ -56,28 +56,30 @@ def run_stream(cmd: list[str] | str, *, env: dict[str, str] | None = None, cwd: 
     return proc.wait()
 
 
-def find_vcvars64() -> Path | None:
+def _find_compatible_msvc(max_minor: int = 49) -> tuple[Path, str | None] | None:
+    """Find a VS installation with MSVC 14.3x/14.4x (compatible with CUDA 12.6 cudafe++).
+
+    Returns (vcvarsall_or_vcvars64_path, vcvars_ver_or_None).
+    """
     pf86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
     pf = os.environ.get("ProgramFiles", r"C:\Program Files")
-
-    # Prefer VS 2022 (officially supported by CUDA 12.x) over newer VS versions (e.g. 18/2026)
-    preferred = [
-        Path(pf86) / "Microsoft Visual Studio" / "2022" / "BuildTools" / "VC" / "Auxiliary" / "Build" / "vcvars64.bat",
-        Path(pf) / "Microsoft Visual Studio" / "2022" / "Community" / "VC" / "Auxiliary" / "Build" / "vcvars64.bat",
-        Path(pf) / "Microsoft Visual Studio" / "2022" / "Professional" / "VC" / "Auxiliary" / "Build" / "vcvars64.bat",
-        Path(pf) / "Microsoft Visual Studio" / "2022" / "Enterprise" / "VC" / "Auxiliary" / "Build" / "vcvars64.bat",
+    candidates: list[Path] = [
+        Path(pf86) / "Microsoft Visual Studio" / "2022" / "BuildTools",
+        Path(pf) / "Microsoft Visual Studio" / "2022" / "Community",
+        Path(pf) / "Microsoft Visual Studio" / "2022" / "Professional",
+        Path(pf) / "Microsoft Visual Studio" / "2022" / "Enterprise",
+        Path(pf86) / "Microsoft Visual Studio" / "18" / "BuildTools",
+        Path(pf) / "Microsoft Visual Studio" / "18" / "Community",
+        Path(pf) / "Microsoft Visual Studio" / "18" / "Professional",
+        Path(pf) / "Microsoft Visual Studio" / "18" / "Enterprise",
     ]
-    for p in preferred:
-        if p.exists():
-            return p
-
     vswhere = Path(pf86) / "Microsoft Visual Studio" / "Installer" / "vswhere.exe"
     if vswhere.exists():
         try:
             out = subprocess.check_output(
                 [
                     str(vswhere),
-                    "-latest",
+                    "-all",
                     "-products",
                     "*",
                     "-requires",
@@ -87,14 +89,62 @@ def find_vcvars64() -> Path | None:
                 ],
                 text=True,
                 stderr=subprocess.DEVNULL,
-            ).strip()
-            if out:
-                cand = Path(out) / "VC" / "Auxiliary" / "Build" / "vcvars64.bat"
-                if cand.exists():
-                    return cand
+            )
+            for line in out.splitlines():
+                p = Path(line.strip())
+                if p.exists() and p not in candidates:
+                    candidates.append(p)
         except Exception:
             pass
+
+    for root in candidates:
+        msvc_dir = root / "VC" / "Tools" / "MSVC"
+        vcvarsall = root / "VC" / "Auxiliary" / "Build" / "vcvarsall.bat"
+        if not msvc_dir.exists() or not vcvarsall.exists():
+            continue
+        compat_vers: list[tuple[tuple[int, ...], str]] = []
+        for d in msvc_dir.iterdir():
+            if not d.is_dir() or not d.name.startswith("14."):
+                continue
+            parts = d.name.split(".")
+            try:
+                minor = int(parts[1])
+                nums = tuple(int(x) for x in parts)
+            except (ValueError, IndexError):
+                continue
+            if minor <= max_minor and (d / "bin" / "Hostx64" / "x64" / "cl.exe").exists():
+                compat_vers.append((nums, d.name))
+        if compat_vers:
+            compat_vers.sort(reverse=True)
+            return vcvarsall, compat_vers[0][1]
     return None
+
+
+def find_vcvars64() -> tuple[Path, str | None] | None:
+    compat = _find_compatible_msvc(max_minor=49)
+    if compat is not None:
+        return compat
+    return None
+
+
+def print_recent_compiler_errors(start_marker: str) -> None:
+    try:
+        lines = LOG_PATH.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return
+    idx = 0
+    for i, line in enumerate(lines):
+        if start_marker in line:
+            idx = i
+    hits = [
+        l for l in lines[idx:]
+        if any(tok in l for tok in ("cudafe++", "ACCESS_VIOLATION", "nvcc error", "nvcc fatal", "fatal error", "error C", "FAILED:"))
+    ]
+    if hits:
+        log_print("\n--- Key compiler errors ---")
+        for h in hits[:12]:
+            log_print("  " + h[:220])
+        log_print("---------------------------")
 
 
 def find_cuda_bin(preferred_mm: str) -> Path | None:
@@ -122,13 +172,18 @@ def find_cuda_bin(preferred_mm: str) -> Path | None:
     return None
 
 
-def load_vcvars_env(vcvars: Path) -> dict[str, str]:
+def load_vcvars_env(vcvars: Path, vcvars_ver: str | None = None) -> dict[str, str]:
     bat = ROOT_DIR / ".run_vcvars_tmp.bat"
     tmp_env = ROOT_DIR / ".vcvars_env_tmp.txt"
     tmp_err = ROOT_DIR / ".vcvars_err_tmp.txt"
+    call_line = (
+        f'call "{vcvars}" x64 -vcvars_ver={vcvars_ver} > "{tmp_err}" 2>&1'
+        if vcvars_ver
+        else f'call "{vcvars}" > "{tmp_err}" 2>&1'
+    )
     try:
         bat.write_text(
-            f'@echo off\r\ncall "{vcvars}" > "{tmp_err}" 2>&1\r\nset > "{tmp_env}"\r\n',
+            f'@echo off\r\n{call_line}\r\nset > "{tmp_env}"\r\n',
             encoding="utf-8",
         )
         subprocess.call(["cmd.exe", "/c", str(bat)])
@@ -209,16 +264,17 @@ def main() -> int:
     log_print(f"  PyTorch CUDA : {torch_cuda}")
     log_print(f"  GPU Arch     : {gpu_arch}")
 
-    # [2/6] Check / Install Visual Studio 2022 C++ Build Tools
+    # [2/6] Check / Install Visual Studio 2022 C++ Build Tools (MSVC 14.3x/14.4x for CUDA 12.6)
     log_print()
-    log_print("[2/6] Checking Visual Studio C++ Build Tools (cl.exe / vcvars64.bat)...")
-    vcvars = find_vcvars64()
-    if vcvars is None:
+    log_print("[2/6] Checking CUDA 12.6-compatible MSVC toolset (14.3x / 14.4x)...")
+    found_vc = find_vcvars64()
+    if found_vc is None:
         if shutil.which("winget") is None:
-            log_print("[ERROR] winget not found. Install Visual Studio 2022 Build Tools (Desktop development with C++) manually.")
+            log_print("[ERROR] winget not found. Install Visual Studio 2022 Build Tools (MSVC 14.4x, Desktop development with C++) manually.")
             return 1
-        log_print("  Not found - installing Visual Studio 2022 C++ Build Tools via winget...")
-        log_print("  (A Visual Studio installer progress window may appear; please wait.)")
+        log_print("  Only VS 18 (MSVC 14.5x) or no MSVC found - CUDA 12.6's cudafe++ crashes on MSVC 14.5x.")
+        log_print("  Installing Visual Studio 2022 Build Tools (MSVC 14.4x) side-by-side via winget...")
+        log_print("  (This leaves VS 18 untouched. A Visual Studio progress window may appear; please wait.)")
         rc = run_stream(
             [
                 "winget",
@@ -232,13 +288,14 @@ def main() -> int:
                 "--passive --wait --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended",
             ]
         )
-        log_print(f"  winget VS Build Tools exit code: {rc}")
-        vcvars = find_vcvars64()
-        if vcvars is None:
-            log_print("[ERROR] Visual Studio C++ Build Tools was not detected after install.")
-            log_print("Check setup_actionmesh4d.log or install 'Desktop development with C++' manually.")
+        log_print(f"  winget VS 2022 Build Tools exit code: {rc}")
+        found_vc = find_vcvars64()
+        if found_vc is None:
+            log_print("[ERROR] CUDA 12.6-compatible MSVC (14.3x/14.4x) was not detected after install.")
+            log_print("In Visual Studio Installer, ensure 'Visual Studio Build Tools 2022' has 'Desktop development with C++' checked.")
             return 1
-    log_print(f"  [OK] Found MSVC: {vcvars}")
+    vcvars, vcvars_ver = found_vc
+    log_print(f"  [OK] Found compatible MSVC {vcvars_ver or 'default'}: {vcvars}")
 
     # [3/6] Check / Install NVIDIA CUDA Toolkit
     log_print()
@@ -286,7 +343,7 @@ def main() -> int:
     # [4/6] Load MSVC + CUDA environment
     log_print()
     log_print("[4/6] Loading MSVC + CUDA build environment...")
-    env = load_vcvars_env(vcvars)
+    env = load_vcvars_env(vcvars, vcvars_ver)
     cuda_home = str(cuda_bin.parent)
     env["CUDA_HOME"] = cuda_home
     env["CUDA_PATH"] = cuda_home
@@ -297,16 +354,9 @@ def main() -> int:
     env["USE_NINJA"] = "1"
     env["PYTHONUNBUFFERED"] = "1"
 
-    # CUDA 12.6 officially targets MSVC up to VS 2022; allow newer VS (e.g. \18\) cleanly
-    if "\\18\\" in str(vcvars):
-        log_print("  [INFO] Using VS 18 with CUDA 12.6 - enabling -allow-unsupported-compiler for nvcc.")
-        prev_flags = env.get("NVCC_APPEND_FLAGS", "").strip()
-        if "-allow-unsupported-compiler" not in prev_flags:
-            env["NVCC_APPEND_FLAGS"] = f"{prev_flags} -allow-unsupported-compiler".strip()
-
     cl_path = shutil.which("cl", path=env.get("PATH"))
     if cl_path is None:
-        log_print("[ERROR] vcvars64.bat loaded but cl.exe is not on PATH.")
+        log_print("[ERROR] vcvarsall.bat loaded but cl.exe is not on PATH.")
         log_print("Make sure the 'C++ x64/x86 build tools' component is checked inside Visual Studio Installer, or check setup_actionmesh4d.log.")
         return 1
     log_print(f"  [OK] cl.exe: {cl_path}")
@@ -344,6 +394,7 @@ def main() -> int:
     log_print("  - Building diso (usually 1-3 minutes)...")
     rc = run_stream([sys.executable, "-m", "pip", "install", "diso", "--no-build-isolation"], env=env)
     if rc != 0:
+        print_recent_compiler_errors("Building diso")
         log_print("[ERROR] Building diso failed. Full details are in setup_actionmesh4d.log.")
         return 1
     log_print("  [OK] diso compiled and installed!")
@@ -352,6 +403,7 @@ def main() -> int:
     log_print("  - Building gsplat (usually 3-8 minutes)...")
     rc = run_stream([sys.executable, "-m", "pip", "install", "gsplat", "--no-binary", "gsplat", "--no-build-isolation"], env=env)
     if rc != 0:
+        print_recent_compiler_errors("Building gsplat")
         log_print("[ERROR] Building gsplat failed. Full details are in setup_actionmesh4d.log.")
         return 1
     log_print("  [OK] gsplat compiled and installed!")
