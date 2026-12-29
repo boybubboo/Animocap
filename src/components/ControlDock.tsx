@@ -543,7 +543,7 @@ export function ControlDock(props: ControlDockProps) {
                     </select>
                   )}
                   <span
-                    className={`text-[11px] font-mono-tabular whitespace-nowrap hidden md:inline ${
+                    className={`text-[11px] font-mono-tabular whitespace-nowrap hidden md:inline pl-2 ml-0.5 mr-1 border-l border-slate-700/80 ${
                       isRunningLocalCuda
                         ? 'text-emerald-400'
                         : solverSettings.modelTier === 'cuda-full'
@@ -553,7 +553,7 @@ export function ControlDock(props: ControlDockProps) {
                   >
                     {activeTierTag}
                   </span>
-                  <label htmlFor="take-select" className="text-xs text-slate-400 whitespace-nowrap">
+                  <label htmlFor="take-select" className="text-xs text-slate-400 whitespace-nowrap pl-1">
                     Take
                   </label>
                   <select
@@ -1070,17 +1070,22 @@ export function ControlDock(props: ControlDockProps) {
                   onClick={() => setShowCudaSetup((v) => !v)}
                   className="text-xs font-medium text-slate-500 hover:text-amber-300 transition-colors whitespace-nowrap"
                 >
-                  {showCudaPanel && solverSettings.modelTier !== 'cuda-full' && !cudaStatus.connected
-                    ? 'Hide Optional Local Bridge'
-                    : showCudaPanel
-                      ? 'Optional Local Bridge'
-                      : 'Optional: Local Python Bridge'}
+                  {cudaStatus.connected
+                    ? showCudaSetup
+                      ? 'Hide Bridge Settings'
+                      : 'Bridge Settings'
+                    : showCudaPanel && solverSettings.modelTier !== 'cuda-full'
+                      ? 'Hide Optional Local Bridge'
+                      : showCudaPanel
+                        ? 'Optional Local Bridge'
+                        : 'Optional: Local Python Bridge'}
                 </button>
               </div>
 
               {/* 3. Local NVIDIA CUDA Connection & Full Offline Weights */}
               {showCudaPanel && (
                 <div className="space-y-2.5 border-t border-slate-800/80 pt-3">
+                  {(!cudaStatus.connected || showCudaSetup) && (
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex flex-wrap items-center gap-2 flex-1 min-w-[260px]">
                       <label htmlFor="cuda-url" className="text-xs text-slate-400 whitespace-nowrap">
@@ -1147,6 +1152,7 @@ export function ControlDock(props: ControlDockProps) {
                       </button>
                     </div>
                   </div>
+                  )}
 
                   {/* Unmistakable Connection Test Result Bar + Contextual 3-Step Setup Checklist */}
                   <div

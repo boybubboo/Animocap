@@ -173,6 +173,8 @@ ACTIONMESH_CKPT = os.environ.get("ACTIONMESH_V2_CKPT", "")
 GNM_CKPT = os.environ.get("GOOGLE_GNM_CKPT", "")
 ACTIONMESH_PIPELINE = None
 GNM_PIPELINE = None
+GNM_OPENXR_CONVERTER = None
+GNM_OPENXR_NAMES: list[str] | None = None
 TORCHVISION_POSE = None
 
 
@@ -202,7 +204,7 @@ def get_bridge_diagnostics() -> dict:
     am_weights = am_dir.exists() and any(am_dir.iterdir())
 
     if gnm_pkg and gnm_weights:
-        gnm_reason = "google/GNM v4 installed & weights cached (head/body preview adapter ready)"
+        gnm_reason = "GMR v4 HEAD + OpenXR face ready (body via MediaPipe CUDA)"
     elif not py_ok_gnm:
         gnm_reason = f"Needs Python 3.12+ (bridge is Python {py_ver})"
     elif not gnm_pkg and not gnm_weights:
@@ -261,10 +263,51 @@ def load_google_gnm():
             variant=gnm_shape_specs.GNMShapeVariant.HEAD,
             preset=catalog.GMRModelPreset.VIT_LARGE,
         )
-        print(f"[Google GNM v4] Loaded GMR HEAD predictor on {DEVICE}")
-    except Exception:
+        print(f"[Google GNM v4] Loaded GMR HEAD predictor on {DEVICE}", flush=True)
+    except Exception as exc:
+        print(f"[Google GNM v4] Could not load GMRModel: {exc}", flush=True)
         GNM_PIPELINE = None
     return GNM_PIPELINE
+
+
+def load_google_gnm_openxr():
+    """Load google/GNM v4 PCA -> 68 OpenXR blendshape converter and channel names."""
+    global GNM_OPENXR_CONVERTER, GNM_OPENXR_NAMES
+    if GNM_OPENXR_CONVERTER is not None and GNM_OPENXR_NAMES is not None:
+        return GNM_OPENXR_CONVERTER, GNM_OPENXR_NAMES
+    try:
+        from gnm import gnm_specs  # type: ignore
+        from gnm.shape.conversion.openxr import openxr_conversion  # type: ignore
+
+        converter = openxr_conversion.OpenXRConversion.from_remote(gnm_specs.GNMMajorVersion.V4)
+        names: list[str] | None = None
+        for attr in ("expression_names", "openxr_names", "blendshape_names", "names"):
+            val = getattr(converter, attr, None)
+            if isinstance(val, (list, tuple)) and len(val) >= 60:
+                names = [str(n) for n in val]
+                break
+
+        if names is None:
+            try:
+                import gnm_numpy  # type: ignore
+
+                openxr_gnm = gnm_numpy.GNM.from_remote(
+                    version=gnm_numpy.GNMMajorVersion.V4,
+                    variant=gnm_numpy.GNMVariant.OPENXR_HEAD,
+                )
+                if hasattr(openxr_gnm, "expression_names"):
+                    names = [str(n) for n in openxr_gnm.expression_names]
+            except Exception as inner_exc:
+                print(f"[Google GNM v4] Note: could not read OpenXR names via gnm_numpy: {inner_exc}", flush=True)
+
+        GNM_OPENXR_CONVERTER = converter
+        GNM_OPENXR_NAMES = names
+        print(f"[Google GNM v4] Loaded OpenXRConversion ({len(names) if names else 'unknown'} named channels)", flush=True)
+    except Exception as exc:
+        print(f"[Google GNM v4] Could not load OpenXRConversion: {exc}", flush=True)
+        GNM_OPENXR_CONVERTER = None
+        GNM_OPENXR_NAMES = None
+    return GNM_OPENXR_CONVERTER, GNM_OPENXR_NAMES
 
 
 def load_torchvision_cuda_pose():
@@ -360,6 +403,193 @@ def extract_mediapipe_face_blendshapes(rgb_frames: list[np.ndarray]) -> list[dic
     except Exception:
         pass
     return results
+
+
+def _normalize_openxr_name(raw: str) -> str:
+    name = raw.lower().strip()
+    for prefix in ("xr_face_parameter_indices_", "openxr_", "blendshape_"):
+        if name.startswith(prefix):
+            name = name[len(prefix):]
+    if name.endswith("_android"):
+        name = name[:-8]
+    return name
+
+
+def _openxr_vec_to_arkit(vec: np.ndarray, names: list[str]) -> dict[str, float]:
+    by_name: dict[str, float] = {}
+    for i, raw in enumerate(names):
+        if i < len(vec):
+            by_name[_normalize_openxr_name(raw)] = float(np.clip(vec[i], 0.0, 1.0))
+
+    def g(*keys: str) -> float:
+        for k in keys:
+            if k in by_name:
+                return by_name[k]
+        return 0.0
+
+    brow_inner_l = g("inner_brow_raiser_l", "brow_inner_up_l")
+    brow_inner_r = g("inner_brow_raiser_r", "brow_inner_up_r")
+    brow_inner = g("inner_brow_raiser", "brow_inner_up") or (brow_inner_l + brow_inner_r) * 0.5
+
+    funnel = max(g("lip_funneler_lb", "mouth_funnel"), g("lip_funneler_lt"), g("lip_funneler_rb"), g("lip_funneler_rt"))
+    pucker = max(g("lip_puckerer_l", "lip_puckerer_r", "mouth_pucker"))
+    cheek_puff = max(g("cheek_puff_l", "cheek_puff_r", "cheek_puff"))
+
+    out: dict[str, float] = {
+        "jawOpen": g("jaw_drop", "jaw_open"),
+        "jawLeft": g("jaw_sideways_left", "jaw_left"),
+        "jawRight": g("jaw_sideways_right", "jaw_right"),
+        "jawForward": g("jaw_thrust", "jaw_forward"),
+        "eyeBlinkLeft": g("eyes_closed_l", "eye_blink_l", "eye_blink_left"),
+        "eyeBlinkRight": g("eyes_closed_r", "eye_blink_r", "eye_blink_right"),
+        "eyeWideLeft": g("upper_lid_raiser_l", "eye_wide_l"),
+        "eyeWideRight": g("upper_lid_raiser_r", "eye_wide_r"),
+        "eyeSquintLeft": g("lid_tightener_l", "eye_squint_l"),
+        "eyeSquintRight": g("lid_tightener_r", "eye_squint_r"),
+        "mouthSmileLeft": g("lip_corner_puller_l", "mouth_smile_l"),
+        "mouthSmileRight": g("lip_corner_puller_r", "mouth_smile_r"),
+        "mouthFrownLeft": g("lip_corner_depressor_l", "mouth_frown_l"),
+        "mouthFrownRight": g("lip_corner_depressor_r", "mouth_frown_r"),
+        "mouthStretchLeft": g("lip_stretcher_l", "mouth_stretch_l"),
+        "mouthStretchRight": g("lip_stretcher_r", "mouth_stretch_r"),
+        "mouthDimpleLeft": g("dimpler_l", "mouth_dimple_l"),
+        "mouthDimpleRight": g("dimpler_r", "mouth_dimple_r"),
+        "mouthFunnel": funnel,
+        "mouthPucker": pucker,
+        "mouthPressLeft": g("lip_pressor_l", "mouth_press_l"),
+        "mouthPressRight": g("lip_pressor_r", "mouth_press_r"),
+        "mouthLowerDownLeft": g("lower_lip_depressor_l"),
+        "mouthLowerDownRight": g("lower_lip_depressor_r"),
+        "mouthUpperUpLeft": g("upper_lip_raiser_l"),
+        "mouthUpperUpRight": g("upper_lip_raiser_r"),
+        "cheekPuff": cheek_puff,
+        "noseSneerLeft": g("nose_wrinkler_l"),
+        "noseSneerRight": g("nose_wrinkler_r"),
+        "browInnerUp": brow_inner,
+        "browOuterUpLeft": g("outer_brow_raiser_l", "brow_outer_up_l"),
+        "browOuterUpRight": g("outer_brow_raiser_r", "brow_outer_up_r"),
+        "browDownLeft": g("brow_lowerer_l", "brow_down_l"),
+        "browDownRight": g("brow_lowerer_r", "brow_down_r"),
+    }
+    return {k: round(float(np.clip(v, 0.0, 1.0)), 4) for k, v in out.items()}
+
+
+def _crop_face_roi_252(rgb: np.ndarray, cx: float, cy: float, half: float) -> np.ndarray | None:
+    h, w = rgb.shape[:2]
+    if half < 12 or h < 24 or w < 24:
+        return None
+    x0 = int(round(cx - half))
+    y0 = int(round(cy - half))
+    x1 = int(round(cx + half))
+    y1 = int(round(cy + half))
+    side = max(2, x1 - x0, y1 - y0)
+    canvas = np.zeros((side, side, 3), dtype=np.uint8)
+    sx0, sy0 = max(0, x0), max(0, y0)
+    sx1, sy1 = min(w, x1), min(h, y1)
+    if sx1 <= sx0 or sy1 <= sy0:
+        return None
+    dx0, dy0 = sx0 - x0, sy0 - y0
+    canvas[dy0:dy0 + (sy1 - sy0), dx0:dx0 + (sx1 - sx0)] = rgb[sy0:sy1, sx0:sx1]
+    return cv2.resize(canvas, (252, 252), interpolation=cv2.INTER_AREA)
+
+
+def extract_google_gnm_v4_face_blendshapes(
+    rgb_frames: list[np.ndarray],
+    screen_2d: np.ndarray | None,
+) -> tuple[list[dict[str, float] | None], str]:
+    """Run real Google GNM v4 GMR HEAD + OpenXRConversion on 252x252 face crops.
+
+    Falls back honestly to MediaPipe FaceMesh if GMR/OpenXR isn't ready or fails.
+    """
+    results: list[dict[str, float] | None] = [None] * len(rgb_frames)
+    gmr_model = load_google_gnm()
+    converter, oxr_names = load_google_gnm_openxr()
+    if gmr_model is None or converter is None or not oxr_names:
+        return extract_mediapipe_face_blendshapes(rgb_frames), "mediapipe-fallback"
+
+    # Build 252x252 face crops using FaceMesh box when detected, else pose head landmarks.
+    crops: list[np.ndarray] = []
+    crop_indices: list[int] = []
+    try:
+        fm = None
+        try:
+            import mediapipe as mp
+
+            if hasattr(mp, "solutions") and hasattr(mp.solutions, "face_mesh"):
+                fm = mp.solutions.face_mesh.FaceMesh(
+                    static_image_mode=False,
+                    max_num_faces=1,
+                    refine_landmarks=False,
+                    min_detection_confidence=0.35,
+                )
+        except Exception:
+            fm = None
+
+        for idx, rgb in enumerate(rgb_frames):
+            h, w = rgb.shape[:2]
+            box = None
+            if fm is not None:
+                res = fm.process(rgb)
+                if res.multi_face_landmarks:
+                    xs = [p.x * w for p in res.multi_face_landmarks[0].landmark]
+                    ys = [p.y * h for p in res.multi_face_landmarks[0].landmark]
+                    cx = (min(xs) + max(xs)) * 0.5
+                    cy = (min(ys) + max(ys)) * 0.5
+                    half = max(max(xs) - min(xs), max(ys) - min(ys)) * 0.78
+                    box = (cx, cy, half)
+
+            if box is None and screen_2d is not None and idx < len(screen_2d):
+                head_pts = screen_2d[idx, :11, :2]
+                xs = head_pts[:, 0] * w
+                ys = head_pts[:, 1] * h
+                span = max(float(np.max(xs) - np.min(xs)), float(np.max(ys) - np.min(ys)))
+                if span > 10.0:
+                    cx = float((np.min(xs) + np.max(xs)) * 0.5)
+                    cy = float((np.min(ys) + np.max(ys)) * 0.5)
+                    box = (cx, cy, span * 1.15)
+
+            if box is not None:
+                crop = _crop_face_roi_252(rgb, box[0], box[1], box[2])
+                if crop is not None:
+                    crops.append(crop)
+                    crop_indices.append(idx)
+
+        if fm is not None:
+            fm.close()
+    except Exception as exc:
+        print(f"[Google GNM v4] Face ROI crop failed, falling back to MediaPipe: {exc}", flush=True)
+        return extract_mediapipe_face_blendshapes(rgb_frames), "mediapipe-fallback"
+
+    if not crops:
+        print("[Google GNM v4] No face crops found in video; falling back to MediaPipe.", flush=True)
+        return extract_mediapipe_face_blendshapes(rgb_frames), "mediapipe-fallback"
+
+    try:
+        batch_size = 16
+        with torch.inference_mode():
+            for start in range(0, len(crops), batch_size):
+                batch = np.stack(crops[start:start + batch_size], axis=0).astype(np.uint8)
+                preds = gmr_model.predict_from_rois(batch)
+                expr = preds.get("expression.coefficients") if isinstance(preds, dict) else None
+                if expr is None:
+                    raise ValueError("GMR predict_from_rois output missing 'expression.coefficients'")
+                if hasattr(expr, "detach"):
+                    expr_np = expr.detach().cpu().numpy()
+                else:
+                    expr_np = np.asarray(expr)
+                openxr = converter.pca_to_openxr(expr_np)
+                if hasattr(openxr, "detach"):
+                    openxr_np = openxr.detach().cpu().numpy()
+                else:
+                    openxr_np = np.asarray(openxr)
+                for offset in range(len(openxr_np)):
+                    frame_idx = crop_indices[start + offset]
+                    results[frame_idx] = _openxr_vec_to_arkit(openxr_np[offset], oxr_names)
+        print(f"[Google GNM v4] Extracted GMR HEAD + OpenXR expressions for {len(crops)}/{len(rgb_frames)} frames.", flush=True)
+        return results, "google-gnm-v4"
+    except Exception as exc:
+        print(f"[Google GNM v4] Inference error, falling back to MediaPipe: {exc}", flush=True)
+        return extract_mediapipe_face_blendshapes(rgb_frames), "mediapipe-fallback"
 
 
 def get_installed_model_flags() -> dict[str, bool]:
@@ -742,22 +972,13 @@ async def reconstruct_google_gnm(
     try:
         rgb_frames = decode_video_frames(tmp_path, target_fps)
         want_face = include_face.lower() == "true"
-        gnm_pipe = load_google_gnm()
-        screen_2d = None
+        joints_3d, screen_2d = fallback_cuda_body_extract(rgb_frames, prefer_mediapipe=True)
         face_seq: list[dict[str, float] | None] = [None] * len(rgb_frames)
+        face_engine = "off"
+        body_engine = "mediapipe-cuda"
 
-        if gnm_pipe is not None and hasattr(gnm_pipe, "predict_video"):
-            with torch.inference_mode():
-                gnm_out = gnm_pipe.predict_video(rgb_frames, include_face=want_face)
-                joints_3d = gnm_out.extract_canonical_33_joints().cpu().numpy()
-                if hasattr(gnm_out, "project_canonical_33_screen"):
-                    screen_2d = gnm_out.project_canonical_33_screen().cpu().numpy()
-                if want_face and hasattr(gnm_out, "extract_openxr_blendshapes"):
-                    face_seq = gnm_out.extract_openxr_blendshapes()
-        else:
-            joints_3d, screen_2d = fallback_cuda_body_extract(rgb_frames, prefer_mediapipe=True)
-            if want_face:
-                face_seq = extract_mediapipe_face_blendshapes(rgb_frames)
+        if want_face:
+            face_seq, face_engine = extract_google_gnm_v4_face_blendshapes(rgb_frames, screen_2d)
 
         if len(joints_3d) >= 5:
             joints_3d = smooth_temporal_cuda(joints_3d, passes=2)
@@ -775,10 +996,19 @@ async def reconstruct_google_gnm(
                 frame_obj["landmarks"] = [{"x": float(p[0]), "y": float(p[1]), "z": float(p[2]), "visibility": 0.98} for p in screen_2d[i]]
             if i < len(face_seq) and face_seq[i]:
                 frame_obj["faceBlendshapes"] = face_seq[i]
-                frame_obj["faceConfidence"] = 0.96
+                frame_obj["faceConfidence"] = 0.98 if face_engine == "google-gnm-v4" else 0.94
             out_frames.append(frame_obj)
 
-        return {"fps": target_fps, "gpu": GPU_NAME, "model": model, "frames": out_frames}
+        engine_used = "google-gnm-v4-head+mediapipe-body" if face_engine == "google-gnm-v4" else f"mediapipe-cuda ({face_engine})"
+        return {
+            "fps": target_fps,
+            "gpu": GPU_NAME,
+            "model": model,
+            "engine_used": engine_used,
+            "body_engine": body_engine,
+            "face_engine": face_engine,
+            "frames": out_frames,
+        }
     finally:
         if os.path.exists(tmp_path):
             os.remove(tmp_path)

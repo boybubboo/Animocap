@@ -133,10 +133,15 @@ export function LocalBridgeMenu({
               </div>
               <p className="mt-1 text-[11px] text-slate-400 truncate font-mono-tabular">
                 {isConnected
-                  ? `${cudaStatus.gpuName || 'CUDA GPU'}${cudaStatus.vramGb ? ` · ${cudaStatus.vramGb} GB` : ''}${diag?.pythonVersion ? ` · Py ${diag.pythonVersion}` : ''}`
+                  ? `${cudaStatus.gpuName || 'CUDA GPU'}${cudaStatus.vramGb ? ` · ${cudaStatus.vramGb} GB` : ''}`
                   : endpoint}
               </p>
-              {isConnected && diag && (
+              {isConnected && diag?.pythonVersion && (
+                <p className="mt-0.5 text-[10px] text-slate-500 font-mono-tabular">
+                  Python {diag.pythonVersion} · Ready
+                </p>
+              )}
+              {isConnected && diag && !(amInstalled && gnmInstalled) && (
                 <p className={`mt-0.5 text-[10px] font-mono-tabular ${diag.hfAuthConfigured ? 'text-emerald-400' : 'text-slate-500'}`}>
                   {diag.hfAuthConfigured ? 'HuggingFace: Fast Auth Active' : 'HuggingFace: Guest (run Optional_Set_HF_Token once for faster pulls)'}
                 </p>
@@ -155,8 +160,18 @@ export function LocalBridgeMenu({
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-slate-200 font-medium">Meta ActionMesh v2</span>
                   <div className="flex items-center gap-2 shrink-0">
-                    <span className={`font-mono-tabular ${amInstalled ? 'text-emerald-400' : 'text-amber-300'}`}>
-                      {amInstalled ? 'Weights Cached' : 'Fallback Active'}
+                    <span
+                      className={`font-mono-tabular ${
+                        amInstalled && diag?.actionMeshRepoPresent && diag?.actionMeshCudaOps
+                          ? 'text-emerald-400'
+                          : 'text-amber-300'
+                      }`}
+                    >
+                      {amInstalled
+                        ? diag?.actionMeshRepoPresent && diag?.actionMeshCudaOps
+                          ? 'Engine Ready'
+                          : 'Weights Cached'
+                        : 'Fallback Active'}
                     </span>
                     {!amInstalled && (
                       <button
@@ -184,8 +199,16 @@ export function LocalBridgeMenu({
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-slate-200 font-medium">Google GNM v4</span>
                   <div className="flex items-center gap-2 shrink-0">
-                    <span className={`font-mono-tabular ${gnmInstalled ? 'text-emerald-400' : 'text-amber-300'}`}>
-                      {gnmInstalled ? 'Weights Cached' : 'Fallback Active'}
+                    <span
+                      className={`font-mono-tabular ${
+                        gnmInstalled && diag?.gnmPkgInstalled ? 'text-emerald-400' : 'text-amber-300'
+                      }`}
+                    >
+                      {gnmInstalled
+                        ? diag?.gnmPkgInstalled
+                          ? 'Engine Ready'
+                          : 'Weights Cached'
+                        : 'Fallback Active'}
                     </span>
                     {!gnmInstalled && (
                       <button
