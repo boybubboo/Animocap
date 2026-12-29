@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { GLTFExporter } from 'three/addons/exporters/GLTFExporter.js';
-import type { CanonicalBoneId, MotionTake, SolverSettings } from '../types/mocap';
+import type { CanonicalBoneId, MotionFrame, MotionTake, SolverSettings } from '../types/mocap';
 import type { HumanoidRetargetSolver } from './retargetSolver';
 
 /**
@@ -40,8 +40,8 @@ export function bakeTakeToAnimationClip(
     const t = Math.min(i * dt, duration);
     times.push(t);
 
-    const frame = sampleInterpolatedLandmarks(take, t);
-    solver.applyPose(frame, dt, settings);
+    const frame = sampleInterpolatedFrame(take, t);
+    solver.applyPoseFrame(frame, dt, settings, take.referenceScreenHip);
 
     for (const [, cal] of mappedEntries) {
       const q = cal.bone.quaternion;
@@ -269,8 +269,8 @@ Frame Time: ${dt.toFixed(6)}
 
   for (let i = 0; i < frameCount; i++) {
     const t = Math.min(i * dt, duration);
-    const frame = sampleInterpolatedLandmarks(take, t);
-    solver.applyPose(frame, dt, settings);
+    const frame = sampleInterpolatedFrame(take, t);
+    solver.applyPoseFrame(frame, dt, settings, take.referenceScreenHip);
 
     const row: string[] = [];
     const hipsCal = solver.calibrated.hips;
@@ -330,14 +330,19 @@ export function exportAnimationClipJson(
   triggerDownload(new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' }), `${safeName}.clip.json`);
 }
 
-export function sampleInterpolatedLandmarks(take: MotionTake, timeSec: number) {
-  const frames = take.frames;
-  if (frames.length === 0) return [];
-  if (frames.length === 1 || timeSec <= frames[0].time) return frames[0].worldLandmarks;
-  const last = frames[frames.length - 1];
-  if (timeSec >= last.time) return last.worldLandmarks;
+const _qa = new THREE.Quaternion();
+const _qb = new THREE.Quaternion();
 
-  // Binary search bracket
+export function sampleInterpolatedFrame(
+  take: MotionTake,
+  timeSec: number
+): Pick<MotionFrame, 'worldLandmarks' | 'landmarks' | 'jointQuaternions' | 'rootPosition'> {
+  const frames = take.frames;
+  if (frames.length === 0) return { worldLandmarks: [], landmarks: [] };
+  if (frames.length === 1 || timeSec <= frames[0].time) return frames[0];
+  const last = frames[frames.length - 1];
+  if (timeSec >= last.time) return last;
+
   let lo = 0;
   let hi = frames.length - 1;
   while (hi - lo > 1) {
@@ -351,7 +356,7 @@ export function sampleInterpolatedLandmarks(take: MotionTake, timeSec: number) {
   const span = Math.max(1e-5, f1.time - f0.time);
   const alpha = THREE.MathUtils.clamp((timeSec - f0.time) / span, 0, 1);
 
-  return f0.worldLandmarks.map((a, idx) => {
+  const worldLandmarks = f0.worldLandmarks.map((a, idx) => {
     const b = f1.worldLandmarks[idx] || a;
     return {
       x: a.x + (b.x - a.x) * alpha,
@@ -360,6 +365,48 @@ export function sampleInterpolatedLandmarks(take: MotionTake, timeSec: number) {
       visibility: (a.visibility ?? 1) * (1 - alpha) + (b.visibility ?? 1) * alpha,
     };
   });
+
+  const landmarks = f0.landmarks.map((a, idx) => {
+    const b = f1.landmarks[idx] || a;
+    return {
+      x: a.x + (b.x - a.x) * alpha,
+      y: a.y + (b.y - a.y) * alpha,
+      z: a.z + (b.z - a.z) * alpha,
+      visibility: (a.visibility ?? 1) * (1 - alpha) + (b.visibility ?? 1) * alpha,
+    };
+  });
+
+  let jointQuaternions: MotionFrame['jointQuaternions'];
+  if (f0.jointQuaternions && f1.jointQuaternions) {
+    jointQuaternions = {};
+    for (const k of Object.keys(f0.jointQuaternions) as CanonicalBoneId[]) {
+      const qa = f0.jointQuaternions[k];
+      const qb = f1.jointQuaternions[k];
+      if (qa && qb) {
+        _qa.set(qa[0], qa[1], qa[2], qa[3]);
+        _qb.set(qb[0], qb[1], qb[2], qb[3]);
+        _qa.slerp(_qb, alpha);
+        jointQuaternions[k] = [_qa.x, _qa.y, _qa.z, _qa.w];
+      } else if (qa) {
+        jointQuaternions[k] = qa;
+      }
+    }
+  }
+
+  let rootPosition: [number, number, number] | undefined;
+  if (f0.rootPosition && f1.rootPosition) {
+    rootPosition = [
+      f0.rootPosition[0] + (f1.rootPosition[0] - f0.rootPosition[0]) * alpha,
+      f0.rootPosition[1] + (f1.rootPosition[1] - f0.rootPosition[1]) * alpha,
+      f0.rootPosition[2] + (f1.rootPosition[2] - f0.rootPosition[2]) * alpha,
+    ];
+  }
+
+  return { worldLandmarks, landmarks, jointQuaternions, rootPosition };
+}
+
+export function sampleInterpolatedLandmarks(take: MotionTake, timeSec: number) {
+  return sampleInterpolatedFrame(take, timeSec).worldLandmarks;
 }
 
 function sanitizeFilename(raw: string): string {

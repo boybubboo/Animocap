@@ -7,9 +7,12 @@ import { detectWebGlCapabilities, probeWebGpuAdapter } from './engine/gpuDetect'
 import {
   applyTemporalConsistencyPass,
   checkCudaBridgeServer,
+  computeReferenceScreenHip,
   generateActionMeshServerScript,
   GpuPoseTracker,
   reconstructVideoWithActionMeshCuda,
+  repairLimbSwaps,
+  stabilizeBackToCameraFlips,
 } from './engine/poseTracker';
 import {
   exportAnimatedGlb,
@@ -17,6 +20,13 @@ import {
   exportMotionBvh,
   triggerDownload,
 } from './engine/animationExporter';
+import {
+  clearAllAssetsFromStorage,
+  deleteAssetFromStorage,
+  listStoredAssets,
+  readAssetBlobFromStorage,
+  saveAssetToStorage,
+} from './engine/assetStorage';
 import type {
   BoneMapping,
   CameraPreset,
@@ -28,6 +38,7 @@ import type {
   PoseLandmark3D,
   RigInfo,
   SolverSettings,
+  UploadedAssetMeta,
 } from './types/mocap';
 
 export default function App() {
@@ -41,6 +52,7 @@ export default function App() {
   const [isLooping, setIsLooping] = useState(true);
   const [playbackSpeed, setPlaybackSpeed] = useState(1);
   const [currentTime, setCurrentTime] = useState(0);
+  const [seekVersion, setSeekVersion] = useState(0);
   const currentTimeRef = useRef(0);
 
   // Dock & Viewport Controls
@@ -57,6 +69,10 @@ export default function App() {
   const [boneMapping, setBoneMapping] = useState<BoneMapping>({});
   const viewportHandleRef = useRef<StageViewportHandle | null>(null);
 
+  // Uploaded Files (IndexedDB storage + active in-memory buffer registry)
+  const [uploadedAssets, setUploadedAssets] = useState<UploadedAssetMeta[]>([]);
+  const bufferBlobsRef = useRef<Map<string, { blob: Blob; objectUrl?: string }>>(new Map());
+
   // GPU & Solver State
   const [gpuCaps, setGpuCaps] = useState<GpuCapabilities>(() => detectWebGlCapabilities());
   const [solverSettings, setSolverSettings] = useState<SolverSettings>({
@@ -69,6 +85,9 @@ export default function App() {
     mirror: false,
     restPoseMode: 'auto',
     temporalConsistency: 0.75,
+    poleVectorTwist: true,
+    globalRootTracking: true,
+    backFacingStabilizer: true,
   });
   const [cudaStatus, setCudaStatus] = useState<CudaServerStatus>({
     connected: false,
@@ -126,11 +145,19 @@ export default function App() {
     return () => window.clearTimeout(t);
   }, [notice]);
 
-  // Probe WebGPU adapter once on mount
+  // Probe WebGPU adapter and load persisted files from IndexedDB storage on mount
   useEffect(() => {
     probeWebGpuAdapter().then(setGpuCaps);
+    listStoredAssets().then((stored) => {
+      if (stored.length > 0) setUploadedAssets(stored);
+    });
+    const blobMap = bufferBlobsRef.current;
     return () => {
       poseTrackerRef.current?.dispose();
+      for (const entry of blobMap.values()) {
+        if (entry.objectUrl) URL.revokeObjectURL(entry.objectUrl);
+      }
+      blobMap.clear();
     };
   }, []);
 
@@ -197,7 +224,12 @@ export default function App() {
       setProcessingStatus('Requesting camera access...');
 
       const stream = await navigator.mediaDevices.getUserMedia({
-        video: { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } },
+        video: {
+          facingMode: 'user',
+          width: { ideal: 1280 },
+          height: { ideal: 720 },
+          frameRate: { ideal: 30 },
+        },
         audio: false,
       });
       mediaStreamRef.current = stream;
@@ -279,10 +311,11 @@ export default function App() {
         setIsRecording(true);
 
         try {
-          const mimeType = MediaRecorder.isTypeSupported('video/webm;codecs=vp9')
-            ? 'video/webm;codecs=vp9'
-            : 'video/webm';
-          const recorder = new MediaRecorder(mediaStreamRef.current!, { mimeType });
+          const candidates = ['video/webm;codecs=vp9', 'video/webm', 'video/mp4'];
+          const supported = candidates.find((m) => typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported(m));
+          const recorder = supported
+            ? new MediaRecorder(mediaStreamRef.current!, { mimeType: supported })
+            : new MediaRecorder(mediaStreamRef.current!);
           recorder.ondataavailable = (ev) => {
             if (ev.data.size > 0) recordedChunksRef.current.push(ev.data);
           };
@@ -323,6 +356,24 @@ export default function App() {
 
     const takeNumber = takes.filter((t) => t.source !== 'preset').length + 1;
     const takeName = `Recorded Acting #${takeNumber}`;
+    const videoAssetId = recordedBlob ? `vid-${Date.now()}` : undefined;
+
+    if (recordedBlob && videoAssetId) {
+      const ext = recordedBlob.type.includes('mp4') ? 'MP4' : 'WEBM';
+      const meta: UploadedAssetMeta = {
+        id: videoAssetId,
+        name: `${takeName}.${ext.toLowerCase()}`,
+        kind: 'video',
+        format: ext,
+        sizeBytes: recordedBlob.size,
+        createdAt: Date.now(),
+        inBuffer: true,
+        inStorage: true,
+      };
+      bufferBlobsRef.current.set(videoAssetId, { blob: recordedBlob, objectUrl: recordedUrl });
+      setUploadedAssets((prev) => [meta, ...prev]);
+      saveAssetToStorage(meta, recordedBlob);
+    }
 
     // If user selected ActionMesh v2 CUDA and server is connected, process via CUDA automatically!
     if (solverSettings.engine === 'actionmesh-v2-cuda' && cudaStatus.connected && recordedBlob) {
@@ -338,14 +389,24 @@ export default function App() {
             setProcessingStatus(msg);
           }
         );
+        const taggedTake: MotionTake = { ...cudaTake, assetId: videoAssetId };
+        if (videoAssetId && taggedTake.videoUrl && taggedTake.videoUrl !== recordedUrl) {
+          if (recordedUrl) URL.revokeObjectURL(recordedUrl);
+          bufferBlobsRef.current.set(videoAssetId, { blob: recordedBlob, objectUrl: taggedTake.videoUrl });
+        }
         setIsProcessingVideo(false);
-        setTakes((prev) => [cudaTake, ...prev]);
-        setActiveTakeId(cudaTake.id);
-        setExportClipName(cudaTake.name.replace(/\s+/g, '_'));
+        setTakes((prev) => [taggedTake, ...prev]);
+        setActiveTakeId(taggedTake.id);
+        setExportClipName(taggedTake.name.replace(/\s+/g, '_'));
         currentTimeRef.current = 0;
         setCurrentTime(0);
+        setSeekVersion((v) => v + 1);
         setIsPlaying(true);
-        showNotice('info', `Converted "${cudaTake.name}" via local NVIDIA CUDA ActionMesh v2.`);
+        if (taggedTake.videoUrl) {
+          setMonitorMode('video');
+          setMonitorVisible(true);
+        }
+        showNotice('info', `Converted "${taggedTake.name}" via local NVIDIA CUDA ActionMesh v2.`);
         return;
       } catch (err) {
         setIsProcessingVideo(false);
@@ -361,10 +422,13 @@ export default function App() {
       return;
     }
 
-    const smoothed = applyTemporalConsistencyPass(capturedFrames, 2);
+    const facingStable = stabilizeBackToCameraFlips(capturedFrames);
+    const repaired = repairLimbSwaps(facingStable);
+    const smoothed = applyTemporalConsistencyPass(repaired, 2);
     const duration = Math.max(0.2, smoothed[smoothed.length - 1].time);
     const newTake: MotionTake = {
       id: `take-${Date.now()}`,
+      assetId: videoAssetId,
       name: takeName,
       duration,
       fps: Math.round(smoothed.length / duration) || 30,
@@ -373,6 +437,7 @@ export default function App() {
       createdAt: Date.now(),
       videoUrl: recordedUrl,
       videoBlob: recordedBlob,
+      referenceScreenHip: computeReferenceScreenHip(smoothed),
     };
 
     setTakes((prev) => [newTake, ...prev]);
@@ -380,6 +445,7 @@ export default function App() {
     setExportClipName(`ActingTake_${String(takeNumber).padStart(2, '0')}`);
     currentTimeRef.current = 0;
     setCurrentTime(0);
+    setSeekVersion((v) => v + 1);
     setIsPlaying(true);
     if (recordedUrl) {
       setMonitorMode('video');
@@ -393,15 +459,35 @@ export default function App() {
   // ============================================================================
 
   const handleUploadVideoFile = useCallback(
-    async (file: File) => {
+    async (file: File | Blob, overrideName?: string, existingAssetId?: string) => {
       stopWebcam();
       setNotice(null);
+      const fileName = overrideName || (file instanceof File ? file.name : 'acting_video.mp4');
       setIsProcessingVideo(true);
       setProcessingPct(5);
-      setProcessingStatus(`Preparing "${file.name}"...`);
+      setProcessingStatus(`Preparing "${fileName}"...`);
 
-      const baseName = file.name.replace(/\.[^.]+$/, '');
+      const baseName = fileName.replace(/\.[^.]+$/, '');
+      const ext = (fileName.split('.').pop() || 'MP4').toUpperCase();
+      const assetId = existingAssetId || `vid-${Date.now()}`;
       const videoUrl = URL.createObjectURL(file);
+
+      // Register in active buffer and persist to IndexedDB storage
+      const assetMeta: UploadedAssetMeta = {
+        id: assetId,
+        name: fileName,
+        kind: 'video',
+        format: ext,
+        sizeBytes: file.size,
+        createdAt: Date.now(),
+        inBuffer: true,
+        inStorage: true,
+      };
+      bufferBlobsRef.current.set(assetId, { blob: file, objectUrl: videoUrl });
+      setUploadedAssets((prev) => [assetMeta, ...prev.filter((a) => a.id !== assetId)]);
+      if (!existingAssetId) {
+        saveAssetToStorage(assetMeta, file);
+      }
 
       try {
         let take: MotionTake;
@@ -416,6 +502,10 @@ export default function App() {
               setProcessingStatus(msg);
             }
           );
+          if (take.videoUrl && take.videoUrl !== videoUrl) {
+            URL.revokeObjectURL(videoUrl);
+            bufferBlobsRef.current.set(assetId, { blob: file, objectUrl: take.videoUrl });
+          }
         } else {
           const tracker = getTracker();
           take = await tracker.extractTakeFromVideo(
@@ -431,15 +521,17 @@ export default function App() {
           );
         }
 
-        setTakes((prev) => [take, ...prev]);
-        setActiveTakeId(take.id);
+        const taggedTake: MotionTake = { ...take, assetId };
+        setTakes((prev) => [taggedTake, ...prev.filter((t) => t.assetId !== assetId)]);
+        setActiveTakeId(taggedTake.id);
         setExportClipName(baseName.replace(/\s+/g, '_'));
         currentTimeRef.current = 0;
         setCurrentTime(0);
+        setSeekVersion((v) => v + 1);
         setIsPlaying(true);
         setMonitorMode('video');
         setMonitorVisible(true);
-        showNotice('info', `Extracted ${take.frames.length} 3D frames from "${file.name}".`);
+        showNotice('info', `Extracted ${taggedTake.frames.length} 3D frames from "${fileName}".`);
       } catch (err) {
         showNotice('error', err instanceof Error ? err.message : 'Failed to extract motion from video.');
       } finally {
@@ -465,12 +557,18 @@ export default function App() {
           setProcessingStatus(msg);
         }
       );
-      setTakes((prev) => [cudaTake, ...prev]);
-      setActiveTakeId(cudaTake.id);
+      const taggedTake: MotionTake = { ...cudaTake, assetId: activeTake.assetId };
+      setTakes((prev) => [taggedTake, ...prev]);
+      setActiveTakeId(taggedTake.id);
       currentTimeRef.current = 0;
       setCurrentTime(0);
+      setSeekVersion((v) => v + 1);
       setIsPlaying(true);
-      showNotice('info', `Refined "${cudaTake.name}" using local NVIDIA CUDA ActionMesh v2.`);
+      if (taggedTake.videoUrl) {
+        setMonitorMode('video');
+        setMonitorVisible(true);
+      }
+      showNotice('info', `Refined "${taggedTake.name}" using local NVIDIA CUDA ActionMesh v2.`);
     } catch (err) {
       showNotice('error', err instanceof Error ? err.message : 'Failed to refine via CUDA bridge.');
     } finally {
@@ -479,25 +577,169 @@ export default function App() {
   }, [activeTake, showNotice, solverSettings.cudaEndpoint]);
 
   // ============================================================================
-  // Rigged GLB / FBX Character Loading & Bone Remapping
+  // Rigged GLB / FBX Character Loading & Buffer/Storage Management
   // ============================================================================
 
   const handleUploadRigFile = useCallback(
-    async (file: File) => {
+    async (file: File | Blob, overrideName?: string, existingAssetId?: string) => {
       if (!viewportHandleRef.current) return;
       setNotice(null);
+      const fileName = overrideName || (file instanceof File ? file.name : 'character.glb');
+      const assetId = existingAssetId || `rig-${Date.now()}`;
+      const ext = (fileName.split('.').pop() || 'GLB').toUpperCase();
+
       try {
-        await viewportHandleRef.current.loadRigFile(file);
-        showNotice('info', `Loaded rigged character "${file.name}" and auto-mapped skeleton.`);
+        await viewportHandleRef.current.loadRigFile(file, fileName, assetId);
+        const assetMeta: UploadedAssetMeta = {
+          id: assetId,
+          name: fileName,
+          kind: 'character',
+          format: ext,
+          sizeBytes: file.size,
+          createdAt: Date.now(),
+          inBuffer: true,
+          inStorage: true,
+        };
+        bufferBlobsRef.current.set(assetId, { blob: file });
+        setUploadedAssets((prev) =>
+          [assetMeta, ...prev.filter((a) => a.id !== assetId)].map((a) =>
+            a.kind === 'character' && a.id !== assetId ? { ...a, inBuffer: false } : a
+          )
+        );
+        if (!existingAssetId) {
+          saveAssetToStorage(assetMeta, file);
+        }
+        showNotice('info', `Loaded rigged character "${fileName}" and auto-mapped skeleton.`);
       } catch (err) {
         showNotice(
           'error',
-          err instanceof Error ? err.message : `Could not load "${file.name}". Ensure it is a valid rigged GLB or FBX.`
+          err instanceof Error ? err.message : `Could not load "${fileName}". Ensure it is a valid rigged GLB or FBX.`
         );
       }
     },
     [showNotice]
   );
+
+  const handleLoadStoredAsset = useCallback(
+    async (assetId: string) => {
+      const asset = uploadedAssets.find((a) => a.id === assetId);
+      if (!asset) return;
+
+      if (asset.kind === 'video') {
+        // If already extracted into takes buffer, switch immediately
+        const existingTake = takes.find((t) => t.assetId === assetId);
+        if (existingTake) {
+          setActiveTakeId(existingTake.id);
+          currentTimeRef.current = 0;
+          setCurrentTime(0);
+          setSeekVersion((v) => v + 1);
+          setIsPlaying(true);
+          if (existingTake.videoUrl) {
+            setMonitorMode('video');
+            setMonitorVisible(true);
+          }
+          return;
+        }
+      }
+
+      const cached = bufferBlobsRef.current.get(assetId)?.blob;
+      const blob = cached || (await readAssetBlobFromStorage(assetId));
+      if (!blob) {
+        showNotice('error', `Could not read "${asset.name}" from storage.`);
+        return;
+      }
+
+      if (asset.kind === 'character') {
+        await handleUploadRigFile(blob, asset.name, assetId);
+      } else {
+        await handleUploadVideoFile(blob, asset.name, assetId);
+      }
+    },
+    [handleUploadRigFile, handleUploadVideoFile, showNotice, takes, uploadedAssets]
+  );
+
+  const handleDeleteUploadedAsset = useCallback(
+    async (assetId: string) => {
+      const asset = uploadedAssets.find((a) => a.id === assetId);
+
+      // 1. Revoke ObjectURL and clear in-memory Blob buffer
+      const bufEntry = bufferBlobsRef.current.get(assetId);
+      if (bufEntry?.objectUrl) {
+        URL.revokeObjectURL(bufEntry.objectUrl);
+      }
+      bufferBlobsRef.current.delete(assetId);
+
+      // 2. If it's the active rigged character on stage, dispose Three.js GPU buffers & revert to Studio Mannequin
+      if (rigInfo?.id === assetId) {
+        viewportHandleRef.current?.resetToStudioRig();
+      }
+
+      // 3. Remove any extracted takes tied to this video asset and revoke their video URLs
+      const remainingTakes = takes.filter((t) => {
+        if (t.assetId === assetId) {
+          if (t.videoUrl && t.videoUrl !== bufEntry?.objectUrl) {
+            URL.revokeObjectURL(t.videoUrl);
+          }
+          return false;
+        }
+        return true;
+      });
+      setTakes(remainingTakes);
+      if (activeTake?.assetId === assetId) {
+        const fallback = remainingTakes[0];
+        if (fallback) {
+          setActiveTakeId(fallback.id);
+          currentTimeRef.current = 0;
+          setCurrentTime(0);
+        }
+        if (monitorMode === 'video') {
+          setMonitorVisible(false);
+        }
+      }
+
+      // 4. Delete permanently from IndexedDB storage & update asset list
+      await deleteAssetFromStorage(assetId);
+      setUploadedAssets((prev) => prev.filter((a) => a.id !== assetId));
+      showNotice('info', `Deleted "${asset?.name || 'file'}" from active buffer and browser storage.`);
+    },
+    [activeTake?.assetId, monitorMode, rigInfo?.id, showNotice, takes, uploadedAssets]
+  );
+
+  const handlePurgeAllAssets = useCallback(async () => {
+    // 1. Revoke all active Blob object URLs & drop memory references
+    for (const entry of bufferBlobsRef.current.values()) {
+      if (entry.objectUrl) URL.revokeObjectURL(entry.objectUrl);
+    }
+    bufferBlobsRef.current.clear();
+
+    // 2. Dispose custom Three.js character from GPU memory if loaded
+    if (rigInfo && rigInfo.format !== 'procedural') {
+      viewportHandleRef.current?.resetToStudioRig();
+    }
+
+    // 3. Drop all user-uploaded / recorded takes from memory buffer, keeping only built-in presets
+    const presetOnly = takes.filter((t) => {
+      if (t.source !== 'preset') {
+        if (t.videoUrl) URL.revokeObjectURL(t.videoUrl);
+        return false;
+      }
+      return true;
+    });
+    setTakes(presetOnly);
+    if (presetOnly[0]) {
+      setActiveTakeId(presetOnly[0].id);
+      currentTimeRef.current = 0;
+      setCurrentTime(0);
+    }
+    if (monitorMode === 'video') {
+      setMonitorVisible(false);
+    }
+
+    // 4. Wipe IndexedDB storage
+    await clearAllAssetsFromStorage();
+    setUploadedAssets([]);
+    showNotice('info', 'Cleared all uploaded files from memory buffer, GPU scene, and browser storage.');
+  }, [monitorMode, rigInfo, showNotice, takes]);
 
   const handleBoneMappingChange = useCallback(
     (boneId: CanonicalBoneId, rigBoneName: string) => {
@@ -522,8 +764,8 @@ export default function App() {
 
   const handleDownloadCudaScript = useCallback(() => {
     const script = generateActionMeshServerScript();
-    triggerDownload(new Blob([script], { type: 'text/x-python' }), 'actionmesh_v2_server.py');
-    showNotice('info', 'Downloaded actionmesh_v2_server.py — run it locally on your NVIDIA RTX laptop.');
+    triggerDownload(new Blob([script], { type: 'text/x-python' }), 'actionmesh_v2_bridge.py');
+    showNotice('info', 'Downloaded actionmesh_v2_bridge.py — run "python actionmesh_v2_bridge.py" to auto-install and start.');
   }, [showNotice]);
 
   // ============================================================================
@@ -586,7 +828,7 @@ export default function App() {
 
   return (
     <main
-      className="relative w-screen h-screen overflow-hidden bg-[#0b0d11]"
+      className="relative w-screen h-[100dvh] overflow-hidden bg-[#0b0d11] touch-none"
       onDragOver={(e) => {
         e.preventDefault();
         if (!isDraggingFile) setIsDraggingFile(true);
@@ -603,6 +845,8 @@ export default function App() {
         isLooping={isLooping}
         playbackSpeed={playbackSpeed}
         currentTimeRef={currentTimeRef}
+        masterVideoRef={monitorVideoRef}
+        syncToVideo={monitorVisible && monitorMode === 'video' && Boolean(activeTake?.videoUrl)}
         liveLandmarksRef={liveLandmarksRef}
         isLiveTracking={isWebcamActive}
         solverSettings={solverSettings}
@@ -621,7 +865,10 @@ export default function App() {
       />
 
       {/* Minimal Top-Left Brand + Quiet Unboxed Metadata (Zero Pills, Zero Pulsing Dots) */}
-      <header className="pointer-events-none fixed top-4 left-5 right-5 z-20 flex items-center justify-between gap-6">
+      <header
+        className="pointer-events-none fixed top-0 left-4 right-4 sm:left-5 sm:right-5 z-20 flex items-start justify-between gap-4"
+        style={{ paddingTop: 'calc(env(safe-area-inset-top, 0px) + 14px)' }}
+      >
         <div className="pointer-events-auto flex flex-col gap-0.5">
           <h1 className="font-display text-base font-semibold tracking-tight text-slate-100 whitespace-nowrap">
             ActionRig Studio
@@ -685,6 +932,12 @@ export default function App() {
         isRecording={isRecording}
         countdown={countdown}
         recordingSeconds={recordingSeconds}
+        isPlaying={isPlaying}
+        isLooping={isLooping}
+        playbackSpeed={playbackSpeed}
+        currentTimeRef={currentTimeRef}
+        seekVersion={seekVersion}
+        onPlaybackEnd={() => setIsPlaying(false)}
         onClose={() => {
           if (isWebcamActive) stopWebcam();
           else setMonitorVisible(false);
@@ -713,8 +966,10 @@ export default function App() {
         activeTake={activeTake}
         onSelectTake={(id) => {
           setActiveTakeId(id);
+          viewportHandleRef.current?.getSolver()?.resetFilters();
           currentTimeRef.current = 0;
           setCurrentTime(0);
+          setSeekVersion((v) => v + 1);
           setIsPlaying(true);
           const chosen = takes.find((t) => t.id === id);
           if (chosen?.videoUrl) {
@@ -732,8 +987,12 @@ export default function App() {
         onChangeSpeed={setPlaybackSpeed}
         currentTime={currentTime}
         onSeek={(t) => {
+          if (Math.abs(currentTimeRef.current - t) > 0.25) {
+            viewportHandleRef.current?.getSolver()?.resetFilters();
+          }
           currentTimeRef.current = t;
           setCurrentTime(t);
+          setSeekVersion((v) => v + 1);
         }}
         isWebcamActive={isWebcamActive}
         isRecording={isRecording}
@@ -782,6 +1041,11 @@ export default function App() {
         onExportGlb={handleExportGlb}
         onExportBvh={handleExportBvh}
         onExportJson={handleExportJson}
+        uploadedAssets={uploadedAssets}
+        activeCharacterAssetId={rigInfo?.format !== 'procedural' ? rigInfo?.id || null : null}
+        onLoadStoredAsset={handleLoadStoredAsset}
+        onDeleteUploadedAsset={handleDeleteUploadedAsset}
+        onPurgeAllAssets={handlePurgeAllAssets}
       />
     </main>
   );

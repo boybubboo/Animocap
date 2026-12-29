@@ -1,12 +1,15 @@
 import { useRef, useState } from 'react';
 import {
   Camera,
+  Check,
   ChevronDown,
   ChevronUp,
+  Copy,
   Cpu,
   Download,
   Eye,
   Film,
+  FolderOpen,
   Pause,
   Play,
   RefreshCw,
@@ -14,10 +17,12 @@ import {
   RotateCcw,
   Sliders,
   Square,
+  Trash2,
   Upload,
   User,
   Video,
 } from 'lucide-react';
+import { formatBytes } from '../engine/assetStorage';
 import {
   CANONICAL_BONE_LIST,
   type BoneMapping,
@@ -28,9 +33,10 @@ import {
   type MotionTake,
   type RigInfo,
   type SolverSettings,
+  type UploadedAssetMeta,
 } from '../types/mocap';
 
-export type DockTab = 'capture' | 'character' | 'solver' | 'export';
+export type DockTab = 'capture' | 'character' | 'files' | 'solver' | 'export';
 
 interface ControlDockProps {
   collapsed: boolean;
@@ -98,6 +104,13 @@ interface ControlDockProps {
   onExportGlb: () => void;
   onExportBvh: () => void;
   onExportJson: () => void;
+
+  // Uploaded Files (Buffer & Storage)
+  uploadedAssets: UploadedAssetMeta[];
+  activeCharacterAssetId: string | null;
+  onLoadStoredAsset: (assetId: string) => void;
+  onDeleteUploadedAsset: (assetId: string) => void;
+  onPurgeAllAssets: () => void;
 }
 
 function formatTimecode(sec: number): string {
@@ -163,20 +176,30 @@ export function ControlDock(props: ControlDockProps) {
     onExportGlb,
     onExportBvh,
     onExportJson,
+    uploadedAssets,
+    activeCharacterAssetId,
+    onLoadStoredAsset,
+    onDeleteUploadedAsset,
+    onPurgeAllAssets,
   } = props;
 
   const videoInputRef = useRef<HTMLInputElement | null>(null);
   const rigInputRef = useRef<HTMLInputElement | null>(null);
   const [showBoneMapper, setShowBoneMapper] = useState(false);
+  const [copiedCmd, setCopiedCmd] = useState(false);
+  const [confirmPurge, setConfirmPurge] = useState(false);
 
   const duration = activeTake?.duration ?? 0;
+  const totalBytes = uploadedAssets.reduce((sum, a) => sum + a.sizeBytes, 0);
+  const activeTakeAssetId = activeTake?.assetId || null;
 
   return (
     <div
-      className="fixed bottom-4 left-1/2 z-20 -translate-x-1/2 transition-transform duration-200 ease-out"
+      className="fixed bottom-3 sm:bottom-4 inset-x-0 mx-auto z-20 transition-transform duration-200 ease-out"
       style={{
-        width: 'min(940px, 94vw)',
-        transform: collapsed ? 'translate(-50%, calc(100% - 34px))' : 'translate(-50%, 0)',
+        width: 'min(940px, 95vw)',
+        paddingBottom: 'env(safe-area-inset-bottom, 0px)',
+        transform: collapsed ? 'translateY(calc(100% - 34px))' : 'translateY(0)',
       }}
     >
       {/* Hidden File Inputs */}
@@ -219,12 +242,17 @@ export function ControlDock(props: ControlDockProps) {
       {/* Unified Studio Dock Panel (Solid dark surface, NO backdrop-filter over WebGL) */}
       <div className="rounded-xl border border-slate-800 bg-[#0e1117] shadow-2xl overflow-hidden">
         {/* Top Row: Workflow Tabs + Compact Camera Angles */}
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800/90 px-4 py-2.5">
-          <div className="flex items-center gap-1 rounded-lg bg-[#151a23] p-1">
+        <div className="flex flex-wrap items-center justify-between gap-2 sm:gap-3 border-b border-slate-800/90 px-3 sm:px-4 py-2">
+          <div className="studio-scroll flex items-center gap-1 rounded-lg bg-[#151a23] p-1 overflow-x-auto max-w-full">
             {(
               [
                 { id: 'capture', label: 'Capture & Video', icon: Video },
                 { id: 'character', label: 'Rigged Character', icon: User },
+                {
+                  id: 'files',
+                  label: uploadedAssets.length > 0 ? `Files (${uploadedAssets.length})` : 'Files',
+                  icon: FolderOpen,
+                },
                 { id: 'solver', label: 'ActionMesh Solver', icon: Cpu },
                 { id: 'export', label: 'Bake & Export', icon: Download },
               ] as const
@@ -273,7 +301,7 @@ export function ControlDock(props: ControlDockProps) {
         </div>
 
         {/* Active Tab Body */}
-        <div className="px-4 py-3.5">
+        <div className="studio-scroll px-3 sm:px-4 py-3 max-h-[38dvh] sm:max-h-none overflow-y-auto">
           {/* TAB 1: CAPTURE & VIDEO */}
           {activeTab === 'capture' && (
             <div className="space-y-3">
@@ -358,6 +386,17 @@ export function ControlDock(props: ControlDockProps) {
                       </option>
                     ))}
                   </select>
+                  {activeTakeAssetId && (
+                    <button
+                      type="button"
+                      onClick={() => onDeleteUploadedAsset(activeTakeAssetId)}
+                      title="Delete take from buffer and storage"
+                      aria-label="Delete selected take from buffer and storage"
+                      className="flex h-7 w-7 items-center justify-center rounded-lg border border-slate-800 bg-[#151a23] text-slate-400 hover:border-red-500/40 hover:text-red-300 transition-colors shrink-0"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  )}
                 </div>
               </div>
 
@@ -378,7 +417,7 @@ export function ControlDock(props: ControlDockProps) {
               )}
 
               {/* Playback Timeline Bar */}
-              <div className="flex items-center gap-3 pt-1 border-t border-slate-800/80">
+              <div className="flex flex-wrap sm:flex-nowrap items-center gap-x-2.5 gap-y-2 sm:gap-3 pt-2 border-t border-slate-800/80">
                 <button
                   type="button"
                   onClick={onTogglePlay}
@@ -389,7 +428,7 @@ export function ControlDock(props: ControlDockProps) {
                   {isPlaying ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5 ml-0.5" />}
                 </button>
 
-                <span className="font-mono-tabular text-xs text-slate-300 w-16 shrink-0">
+                <span className="font-mono-tabular text-xs text-slate-300 shrink-0">
                   {formatTimecode(currentTime)}
                 </span>
 
@@ -402,35 +441,37 @@ export function ControlDock(props: ControlDockProps) {
                   disabled={!activeTake || isWebcamActive}
                   onChange={(e) => onSeek(Number(e.target.value))}
                   aria-label="Timeline scrubber"
-                  className="studio-slider flex-1"
+                  className="studio-slider flex-1 min-w-[96px] w-full"
                 />
 
-                <span className="font-mono-tabular text-xs text-slate-500 w-16 text-right shrink-0">
+                <span className="font-mono-tabular text-xs text-slate-500 text-right shrink-0">
                   {formatTimecode(duration)}
                 </span>
 
-                <button
-                  type="button"
-                  onClick={onToggleLoop}
-                  aria-label="Toggle loop"
-                  className={`flex h-8 w-8 items-center justify-center rounded-lg transition-colors shrink-0 ${
-                    isLooping ? 'bg-amber-500/15 text-amber-400' : 'text-slate-400 hover:text-slate-200'
-                  }`}
-                >
-                  <Repeat className="w-3.5 h-3.5" />
-                </button>
+                <div className="flex items-center gap-2 ml-auto sm:ml-0 shrink-0">
+                  <button
+                    type="button"
+                    onClick={onToggleLoop}
+                    aria-label="Toggle loop"
+                    className={`flex h-8 w-8 items-center justify-center rounded-lg transition-colors shrink-0 ${
+                      isLooping ? 'bg-amber-500/15 text-amber-400' : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    <Repeat className="w-3.5 h-3.5" />
+                  </button>
 
-                <select
-                  aria-label="Playback speed"
-                  value={playbackSpeed}
-                  onChange={(e) => onChangeSpeed(Number(e.target.value))}
-                  className="rounded-lg border border-slate-800 bg-[#151a23] px-2 py-1 text-xs font-mono-tabular text-slate-300 focus:border-amber-500 focus:outline-none"
-                >
-                  <option value={0.25}>0.25x</option>
-                  <option value={0.5}>0.5x</option>
-                  <option value={1}>1.0x</option>
-                  <option value={1.5}>1.5x</option>
-                </select>
+                  <select
+                    aria-label="Playback speed"
+                    value={playbackSpeed}
+                    onChange={(e) => onChangeSpeed(Number(e.target.value))}
+                    className="rounded-lg border border-slate-800 bg-[#151a23] px-2 py-1 text-xs font-mono-tabular text-slate-300 focus:border-amber-500 focus:outline-none"
+                  >
+                    <option value={0.25}>0.25x</option>
+                    <option value={0.5}>0.5x</option>
+                    <option value={1}>1.0x</option>
+                    <option value={1.5}>1.5x</option>
+                  </select>
+                </div>
               </div>
             </div>
           )}
@@ -561,12 +602,144 @@ export function ControlDock(props: ControlDockProps) {
             </div>
           )}
 
-          {/* TAB 3: ACTIONMESH SOLVER & NVIDIA GPU BRIDGE */}
+          {/* TAB 3: UPLOADED FILES (BUFFER & STORAGE) */}
+          {activeTab === 'files' && (
+            <div className="space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex flex-wrap items-center gap-2 text-xs text-slate-400">
+                  <span className="font-medium text-slate-200">
+                    {uploadedAssets.length} {uploadedAssets.length === 1 ? 'uploaded file' : 'uploaded files'}
+                  </span>
+                  <span aria-hidden="true">·</span>
+                  <span className="font-mono-tabular">{formatBytes(totalBytes)} total</span>
+                  <span aria-hidden="true">·</span>
+                  <span>IndexedDB storage &amp; active GPU/memory buffer</span>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => rigInputRef.current?.click()}
+                    className="rounded-lg border border-slate-700 bg-[#151a23] px-3 py-1.5 text-xs font-medium text-slate-200 hover:border-slate-500 hover:text-white transition-colors whitespace-nowrap shrink-0"
+                  >
+                    Upload GLB / FBX
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => videoInputRef.current?.click()}
+                    disabled={isProcessingVideo}
+                    className="rounded-lg border border-slate-700 bg-[#151a23] px-3 py-1.5 text-xs font-medium text-slate-200 hover:border-slate-500 hover:text-white disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+                  >
+                    Upload Video
+                  </button>
+
+                  {uploadedAssets.length > 0 && (
+                    confirmPurge ? (
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onPurgeAllAssets();
+                            setConfirmPurge(false);
+                          }}
+                          className="rounded-lg bg-red-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-red-500 transition-colors whitespace-nowrap shrink-0"
+                        >
+                          Confirm Purge All
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmPurge(false)}
+                          className="rounded-lg border border-slate-700 px-2.5 py-1.5 text-xs text-slate-300 hover:text-white whitespace-nowrap shrink-0"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmPurge(true)}
+                        className="flex items-center gap-1.5 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-1.5 text-xs font-medium text-red-300 hover:bg-red-500/20 transition-colors whitespace-nowrap shrink-0"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>Clear All Buffer &amp; Storage</span>
+                      </button>
+                    )
+                  )}
+                </div>
+              </div>
+
+              {uploadedAssets.length === 0 ? (
+                <div className="border-t border-slate-800/80 pt-3 text-xs text-slate-400">
+                  No uploaded characters or acting videos in storage yet. Any <span className="text-slate-200">.glb</span>, <span className="text-slate-200">.fbx</span>, or acting video you upload or record appears here so you can reload or permanently delete it from memory and browser storage.
+                </div>
+              ) : (
+                <div className="studio-scroll divide-y divide-slate-800/80 border-t border-slate-800/80 max-h-40 overflow-y-auto pr-1">
+                  {uploadedAssets.map((asset) => {
+                    const isActiveRig = asset.kind === 'character' && activeCharacterAssetId === asset.id;
+                    const isActiveTake = asset.kind === 'video' && activeTakeAssetId === asset.id;
+                    const isActive = isActiveRig || isActiveTake;
+                    const residency =
+                      asset.inBuffer && asset.inStorage
+                        ? isActive
+                          ? 'Active in buffer · Stored'
+                          : 'In buffer · Stored'
+                        : asset.inBuffer
+                          ? 'In buffer only'
+                          : 'Stored on disk';
+
+                    return (
+                      <div key={asset.id} className="flex items-center justify-between gap-3 py-2 text-xs">
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-2">
+                            <span className="font-medium text-slate-100 truncate">{asset.name}</span>
+                            {isActive && <span className="text-amber-400 shrink-0">Active</span>}
+                          </div>
+                          <div className="flex flex-wrap items-center gap-1.5 text-slate-400 mt-0.5">
+                            <span>{asset.kind === 'character' ? 'Character' : 'Acting Video'}</span>
+                            <span aria-hidden="true">·</span>
+                            <span>{asset.format}</span>
+                            <span aria-hidden="true">·</span>
+                            <span className="font-mono-tabular">{formatBytes(asset.sizeBytes)}</span>
+                            <span aria-hidden="true">·</span>
+                            <span>{residency}</span>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-2 shrink-0">
+                          {!isActive && (
+                            <button
+                              type="button"
+                              onClick={() => onLoadStoredAsset(asset.id)}
+                              disabled={isProcessingVideo}
+                              className="rounded-md border border-slate-700 bg-[#151a23] px-2.5 py-1 text-xs font-medium text-slate-200 hover:border-amber-500/60 hover:text-white disabled:opacity-50 transition-colors whitespace-nowrap"
+                            >
+                              {asset.kind === 'character' ? 'Load Rig' : 'Load Take'}
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => onDeleteUploadedAsset(asset.id)}
+                            aria-label={`Delete ${asset.name} from buffer and storage`}
+                            className="flex items-center gap-1 rounded-md border border-slate-800 bg-[#151a23] px-2.5 py-1 text-xs font-medium text-slate-300 hover:border-red-500/40 hover:bg-red-500/10 hover:text-red-300 transition-colors whitespace-nowrap"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                            <span>Delete</span>
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* TAB 4: ACTIONMESH SOLVER & NVIDIA GPU BRIDGE */}
           {activeTab === 'solver' && (
             <div className="space-y-3.5">
               {/* Engine Selection + Hardware GPU readout */}
               <div className="flex flex-wrap items-center justify-between gap-3">
-                <div className="flex items-center gap-1 rounded-lg bg-[#151a23] p-1">
+                <div className="studio-scroll flex items-center gap-1 rounded-lg bg-[#151a23] p-1 overflow-x-auto max-w-full">
                   <button
                     type="button"
                     onClick={() => onUpdateSolver({ engine: 'browser-gpu' })}
@@ -628,7 +801,19 @@ export function ControlDock(props: ControlDockProps) {
                       className="flex items-center gap-1.5 rounded-lg bg-amber-500/15 px-3 py-1.5 text-xs font-medium text-amber-300 hover:bg-amber-500/25 whitespace-nowrap shrink-0"
                     >
                       <Download className="w-3.5 h-3.5" />
-                      <span>Download actionmesh_v2_server.py</span>
+                      <span>Download Auto-Install Server</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        navigator.clipboard?.writeText('python actionmesh_v2_bridge.py').catch(() => {});
+                        setCopiedCmd(true);
+                        window.setTimeout(() => setCopiedCmd(false), 2000);
+                      }}
+                      className="flex items-center gap-1.5 rounded-lg border border-slate-700 bg-[#151a23] px-3 py-1.5 text-xs font-medium text-slate-300 hover:text-white whitespace-nowrap shrink-0"
+                    >
+                      {copiedCmd ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+                      <span>{copiedCmd ? 'Copied Command' : 'Copy Run Command'}</span>
                     </button>
                   </div>
                   <div className="text-xs w-full">
@@ -640,7 +825,7 @@ export function ControlDock(props: ControlDockProps) {
                     ) : (
                       <span className="text-slate-400">
                         {cudaStatus.error ||
-                          'Run actionmesh_v2_server.py locally on your NVIDIA RTX laptop to process videos via PyTorch CUDA ActionMesh v2. Falls back to Browser GPU automatically when offline.'}
+                          'Zero manual pip installs: click Download Auto-Install Server and run "python actionmesh_v2_bridge.py" — it auto-creates an isolated venv, detects your NVIDIA GPU, installs CUDA PyTorch + dependencies, and connects here.'}
                       </span>
                     )}
                   </div>
@@ -700,7 +885,27 @@ export function ControlDock(props: ControlDockProps) {
                 </div>
               </div>
 
-              <div className="flex flex-wrap items-center gap-5 pt-0.5 text-xs text-slate-300">
+              <div className="flex flex-wrap items-center gap-x-5 gap-y-2 pt-0.5 text-xs text-slate-300">
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={solverSettings.poleVectorTwist}
+                    onChange={(e) => onUpdateSolver({ poleVectorTwist: e.target.checked })}
+                    className="accent-amber-500 rounded"
+                  />
+                  <span>3-Axis Twist & Clavicles</span>
+                </label>
+
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={solverSettings.globalRootTracking}
+                    onChange={(e) => onUpdateSolver({ globalRootTracking: e.target.checked })}
+                    className="accent-amber-500 rounded"
+                  />
+                  <span>Global Root Motion</span>
+                </label>
+
                 <label className="flex items-center gap-2 cursor-pointer">
                   <input
                     type="checkbox"
@@ -708,7 +913,17 @@ export function ControlDock(props: ControlDockProps) {
                     onChange={(e) => onUpdateSolver({ footLock: e.target.checked })}
                     className="accent-amber-500 rounded"
                   />
-                  <span>Floor Grounding Lock</span>
+                  <span>Foot Pin IK &amp; Floor Lock</span>
+                </label>
+
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={solverSettings.backFacingStabilizer}
+                    onChange={(e) => onUpdateSolver({ backFacingStabilizer: e.target.checked })}
+                    className="accent-amber-500 rounded"
+                  />
+                  <span>Back-to-Camera Stabilizer</span>
                 </label>
 
                 <label className="flex items-center gap-2 cursor-pointer">

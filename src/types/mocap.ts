@@ -54,14 +54,18 @@ export type MotionSourceType = 'browser-gpu' | 'actionmesh-v2-cuda' | 'preset';
 
 export interface MotionFrame {
   time: number;
-  landmarks: PoseLandmark3D[]; // Normalized 2D/depth screen landmarks (for overlay)
+  landmarks: PoseLandmark3D[]; // Normalized 2D/depth screen landmarks (for overlay + global root trajectory)
   worldLandmarks: PoseLandmark3D[]; // Metric 3D world landmarks (meters, hip-centered)
   source: MotionSourceType;
   confidence?: number;
+  // Optional native 6-DoF rotations & global root translation from Meta ActionMesh v2 / SMPL-X CUDA bridge
+  jointQuaternions?: Partial<Record<CanonicalBoneId, [number, number, number, number]>>;
+  rootPosition?: [number, number, number];
 }
 
 export interface MotionTake {
   id: string;
+  assetId?: string;
   name: string;
   duration: number;
   fps: number;
@@ -70,6 +74,19 @@ export interface MotionTake {
   createdAt: number;
   videoUrl?: string;
   videoBlob?: Blob;
+  // Baseline screen-space calibration computed from first clear standing frames
+  referenceScreenHip?: { x: number; y: number; torsoHeight: number; aspect?: number };
+}
+
+export interface UploadedAssetMeta {
+  id: string;
+  name: string;
+  kind: 'character' | 'video';
+  format: string; // e.g. 'GLB', 'FBX', 'MP4', 'WEBM'
+  sizeBytes: number;
+  createdAt: number;
+  inBuffer: boolean;
+  inStorage: boolean;
 }
 
 export interface GpuCapabilities {
@@ -94,6 +111,9 @@ export interface SolverSettings {
   mirror: boolean;
   restPoseMode: 'auto' | 't-pose' | 'a-pose';
   temporalConsistency: number; // 0 to 1 ActionMesh temporal stability blend
+  poleVectorTwist: boolean; // Full 3-axis swing-twist + clavicle + wrist/foot plane solving
+  globalRootTracking: boolean; // Fuse screen-space hip travel & apparent scale for walking/crouching/jumping
+  backFacingStabilizer: boolean; // Prevent 180-deg front/back flips when standing still with back to camera
 }
 
 export interface RigInfo {

@@ -8,7 +8,7 @@ import { FBXLoader } from 'three/addons/loaders/FBXLoader.js';
 import { buildStudioActorRig, createMocapStageFloor } from '../engine/studioRigBuilder';
 import { HumanoidRetargetSolver } from '../engine/retargetSolver';
 import { detectWebGlCapabilities } from '../engine/gpuDetect';
-import { sampleInterpolatedLandmarks } from '../engine/animationExporter';
+import { sampleInterpolatedFrame } from '../engine/animationExporter';
 import type {
   BoneMapping,
   CameraPreset,
@@ -19,7 +19,7 @@ import type {
 } from '../types/mocap';
 
 export interface StageViewportHandle {
-  loadRigFile: (file: File) => Promise<void>;
+  loadRigFile: (file: File | Blob, fileName?: string, assetId?: string) => Promise<void>;
   resetToStudioRig: () => void;
   updateBoneMapping: (mapping: BoneMapping) => void;
   recalibrateRestPose: () => void;
@@ -32,6 +32,8 @@ interface StageViewportProps {
   isLooping: boolean;
   playbackSpeed: number;
   currentTimeRef: React.MutableRefObject<number>;
+  masterVideoRef: React.RefObject<HTMLVideoElement | null>;
+  syncToVideo: boolean;
   liveLandmarksRef: React.MutableRefObject<PoseLandmark3D[] | null>;
   isLiveTracking: boolean;
   solverSettings: SolverSettings;
@@ -59,6 +61,8 @@ export function StageViewport({
   isLooping,
   playbackSpeed,
   currentTimeRef,
+  masterVideoRef,
+  syncToVideo,
   liveLandmarksRef,
   isLiveTracking,
   solverSettings,
@@ -81,6 +85,7 @@ export function StageViewport({
     isPlaying,
     isLooping,
     playbackSpeed,
+    syncToVideo,
     isLiveTracking,
     solverSettings,
     showSkeleton,
@@ -95,6 +100,7 @@ export function StageViewport({
     isPlaying,
     isLooping,
     playbackSpeed,
+    syncToVideo,
     isLiveTracking,
     solverSettings,
     showSkeleton,
@@ -276,7 +282,16 @@ export function StageViewport({
           if (m.isMesh) {
             m.geometry?.dispose();
             const mats = Array.isArray(m.material) ? m.material : [m.material];
-            mats.forEach((mat) => mat?.dispose?.());
+            mats.forEach((mat) => {
+              if (!mat) return;
+              // Explicitly release GPU texture memory from uploaded GLB/FBX materials
+              for (const val of Object.values(mat)) {
+                if (val && typeof val === 'object' && 'isTexture' in val && (val as THREE.Texture).isTexture) {
+                  (val as THREE.Texture).dispose();
+                }
+              }
+              mat.dispose?.();
+            });
           }
         });
         activeRigRootRef.current = null;
@@ -388,8 +403,10 @@ export function StageViewport({
     const fbxLoader = new FBXLoader();
 
     viewportHandleRef.current = {
-      loadRigFile: async (file: File) => {
-        const ext = file.name.split('.').pop()?.toLowerCase() || '';
+      loadRigFile: async (file: File | Blob, fileName?: string, assetId?: string) => {
+        const resolvedName = fileName || (file instanceof File ? file.name : 'character.glb');
+        const resolvedId = assetId || `rig-${Date.now()}`;
+        const ext = resolvedName.split('.').pop()?.toLowerCase() || '';
         const buffer = await file.arrayBuffer();
 
         if (ext === 'glb' || ext === 'gltf') {
@@ -398,7 +415,7 @@ export function StageViewport({
               buffer,
               '',
               (gltf) => {
-                mountCharacter(gltf.scene, `rig-${Date.now()}`, file.name, 'glb');
+                mountCharacter(gltf.scene, resolvedId, resolvedName, 'glb');
                 resolve();
               },
               (err) => reject(err)
@@ -407,7 +424,7 @@ export function StageViewport({
         } else if (ext === 'fbx') {
           try {
             const fbxGroup = fbxLoader.parse(buffer, '');
-            mountCharacter(fbxGroup, `rig-${Date.now()}`, file.name, 'fbx');
+            mountCharacter(fbxGroup, resolvedId, resolvedName, 'fbx');
           } catch (err) {
             propsRef.current.onRigError(
               err instanceof Error ? `FBX parse error: ${err.message}` : 'Failed to parse FBX rig'
@@ -496,6 +513,7 @@ export function StageViewport({
         isPlaying: playing,
         isLooping: looping,
         playbackSpeed: speed,
+        syncToVideo: useVideoClock,
         isLiveTracking: live,
         solverSettings: settings,
       } = propsRef.current;
@@ -527,23 +545,36 @@ export function StageViewport({
           solver.applyPose(liveLandmarksRef.current, dt, settings);
         } else if (take && take.frames.length > 0) {
           if (playing) {
-            let nextT = currentTimeRef.current + dt * speed;
-            if (nextT >= take.duration) {
-              if (looping) {
-                nextT = nextT % Math.max(0.05, take.duration);
-              } else {
-                nextT = take.duration;
-                propsRef.current.onPlaybackEnd();
+            const vid = useVideoClock ? masterVideoRef.current : null;
+            if (vid && vid.readyState >= 2 && !vid.paused && !vid.seeking && Number.isFinite(vid.currentTime)) {
+              // Video element is the smooth hardware master clock — zero frame skips, zero drift
+              const prevT = currentTimeRef.current;
+              const nextT = Math.min(take.duration, Math.max(0, vid.currentTime));
+              if (Math.abs(prevT - nextT) > 0.35) {
+                // Clean loop wrap-around or seek jump — release stale foot pins & facing state
+                solver.resetFilters();
               }
+              currentTimeRef.current = nextT;
+            } else if (!useVideoClock || !vid) {
+              let nextT = currentTimeRef.current + dt * speed;
+              if (nextT >= take.duration) {
+                if (looping) {
+                  nextT = nextT % Math.max(0.05, take.duration);
+                  solver.resetFilters();
+                } else {
+                  nextT = take.duration;
+                  propsRef.current.onPlaybackEnd();
+                }
+              }
+              currentTimeRef.current = nextT;
             }
-            currentTimeRef.current = nextT;
-            if (now - lastUiSync > 50) {
+            if (now - lastUiSync > 33) {
               lastUiSync = now;
-              propsRef.current.onTimeUpdate(nextT);
+              propsRef.current.onTimeUpdate(currentTimeRef.current);
             }
           }
-          const sampled = sampleInterpolatedLandmarks(take, currentTimeRef.current);
-          solver.applyPose(sampled, dt, settings);
+          const sampledFrame = sampleInterpolatedFrame(take, currentTimeRef.current);
+          solver.applyPoseFrame(sampledFrame, dt, settings, take.referenceScreenHip);
         }
 
         // Keep contact shadow centered under character hips
@@ -581,7 +612,7 @@ export function StageViewport({
       }
       viewportHandleRef.current = null;
     };
-  }, [currentTimeRef, liveLandmarksRef, viewportHandleRef]);
+  }, [currentTimeRef, liveLandmarksRef, masterVideoRef, viewportHandleRef]);
 
   return (
     <div className="relative w-full h-full overflow-hidden bg-[#0b0d11]">
