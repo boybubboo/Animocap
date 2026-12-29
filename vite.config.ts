@@ -27,6 +27,35 @@ export default defineConfig(() => {
           }
         },
       },
+      {
+        name: 'local-shutdown-endpoint',
+        apply: 'serve',
+        configureServer(server) {
+          server.middlewares.use('/__actionrig/shutdown', (req, res, next) => {
+            if (req.method !== 'POST') return next();
+            const remote = req.socket.remoteAddress || '';
+            const isLoopback = remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1';
+            const origin = String(req.headers.origin || '');
+            const allowedOrigin =
+              !origin ||
+              origin.startsWith('http://localhost:') ||
+              origin.startsWith('http://127.0.0.1:') ||
+              origin === 'http://localhost' ||
+              origin === 'http://127.0.0.1';
+            if (!isLoopback || !allowedOrigin) {
+              res.statusCode = 403;
+              res.end('Forbidden');
+              return;
+            }
+            res.setHeader('Content-Type', 'application/json');
+            res.statusCode = 200;
+            res.end(JSON.stringify({ok: true}));
+            setTimeout(() => {
+              server.close().finally(() => process.exit(0));
+            }, 250);
+          });
+        },
+      },
     ],
     // Pre-bundle pre-installed React hook libraries at boot so lazy discovery
     // with HMR disabled cannot split React across mismatched .vite/deps hashes.

@@ -1367,6 +1367,26 @@ export async function checkCudaBridgeServer(endpoint: string): Promise<CudaServe
   }
 }
 
+export async function requestCudaBridgeShutdown(endpoint: string): Promise<boolean> {
+  const cleanUrl = endpoint.trim().replace(/\/+$/, '');
+  if (!cleanUrl) return false;
+  const controller = new AbortController();
+  const timeout = window.setTimeout(() => controller.abort(), 2500);
+  try {
+    const res = await fetch(`${cleanUrl}/api/shutdown`, {
+      method: 'POST',
+      signal: controller.signal,
+      mode: 'cors',
+      cache: 'no-store',
+    });
+    window.clearTimeout(timeout);
+    return res.ok;
+  } catch {
+    window.clearTimeout(timeout);
+    return false;
+  }
+}
+
 export async function requestCudaModelDownload(
   endpoint: string,
   modelId: 'google-gnm-v4' | 'meta-actionmesh-v2' | 'all'

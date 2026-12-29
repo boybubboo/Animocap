@@ -373,6 +373,26 @@ def health():
     }
 
 
+@app.post("/api/shutdown")
+def api_shutdown(request: Request):
+    import threading
+
+    client_host = request.client.host if request.client else ""
+    origin = request.headers.get("origin") or ""
+    allowed_origin = (
+        not origin
+        or origin.startswith("http://localhost:")
+        or origin.startswith("http://127.0.0.1:")
+        or origin in ("http://localhost", "http://127.0.0.1")
+    )
+    if client_host not in ("127.0.0.1", "::1", "localhost") or not allowed_origin:
+        return Response(status_code=403)
+
+    print("[ActionRig Bridge] Shutdown requested from local studio UI.")
+    threading.Timer(0.25, lambda: os._exit(0)).start()
+    return {"ok": True}
+
+
 def smooth_temporal_cuda(arr: np.ndarray, passes: int = 2) -> np.ndarray:
     if arr.shape[0] >= 3:
         despiked = arr.copy()

@@ -5,6 +5,7 @@ import { FaceMonitor } from './components/FaceMonitor';
 import { CompareBar } from './components/CompareBar';
 import { ControlDock, type DockTab } from './components/ControlDock';
 import { RigControlWings } from './components/RigControlWings';
+import { LocalBridgeMenu } from './components/LocalBridgeMenu';
 import { createPresetActingTakes } from './engine/presetTakes';
 import { detectWebGlCapabilities, probeWebGpuAdapter } from './engine/gpuDetect';
 import {
@@ -18,6 +19,7 @@ import {
   reconstructVideoWithActionMeshCuda,
   reconstructVideoWithGoogleGnmCuda,
   repairLimbSwaps,
+  requestCudaBridgeShutdown,
   requestCudaModelDownload,
   stabilizeBackToCameraFlips,
   type BrowserModelVariant,
@@ -134,6 +136,15 @@ export default function App() {
     latencyMs: null,
   });
   const [cudaAutoRetry, setCudaAutoRetry] = useState(false);
+  const isLocalHttp = useMemo(
+    () =>
+      typeof window !== 'undefined' &&
+      window.location.protocol === 'http:' &&
+      (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1'),
+    []
+  );
+  const [bridgeWaiting, setBridgeWaiting] = useState(isLocalHttp);
+  const [studioStopped, setStudioStopped] = useState(false);
 
   const [browserModelStatus, setBrowserModelStatus] = useState<BrowserModelRuntimeStatus>({
     poseState: 'idle',
@@ -230,12 +241,17 @@ export default function App() {
     if (isLocalHttp) {
       let attempts = 0;
       const tryLocalConnect = async () => {
-        if (disposed || attempts >= 15) return;
+        if (disposed) return;
+        if (attempts >= 15) {
+          setBridgeWaiting(false);
+          return;
+        }
         attempts += 1;
         const res = await checkCudaBridgeServer(solverSettingsRef.current.cudaEndpoint);
         if (disposed) return;
         if (res.connected) {
           setCudaStatus(res);
+          setBridgeWaiting(false);
           showNotice(
             'info',
             `Connected to local RTX bridge (${res.gpuName || 'CUDA GPU'}${res.latencyMs ? ` · ${res.latencyMs} ms` : ''}).`
@@ -245,6 +261,8 @@ export default function App() {
         retryTimer = window.setTimeout(tryLocalConnect, 3000);
       };
       tryLocalConnect();
+    } else {
+      setBridgeWaiting(false);
     }
 
     const blobMap = bufferBlobsRef.current;
@@ -1089,6 +1107,29 @@ export default function App() {
     }
   }, [showNotice, solverSettings.cudaEndpoint]);
 
+  const handleShutdownStudio = useCallback(async () => {
+    setCudaAutoRetry(false);
+    setBridgeWaiting(false);
+    await requestCudaBridgeShutdown(solverSettings.cudaEndpoint);
+    setCudaStatus((prev) => ({
+      ...prev,
+      connected: false,
+      checking: false,
+      gpuName: null,
+      vramGb: null,
+      modelLoaded: null,
+      error: null,
+    }));
+    if (isLocalHttp) {
+      try {
+        await fetch('/__actionrig/shutdown', { method: 'POST' });
+      } catch {
+        // Server may close the socket right as it exits.
+      }
+    }
+    setStudioStopped(true);
+  }, [isLocalHttp, solverSettings.cudaEndpoint]);
+
   // Quiet background Auto-Connect polling while user starts actionrig_dual_bridge.py locally
   useEffect(() => {
     if (!cudaAutoRetry || cudaStatus.connected) return;
@@ -1396,6 +1437,17 @@ export default function App() {
       }}
       onDrop={handleDrop}
     >
+      {studioStopped && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#0b0d11]/95 backdrop-blur-sm px-6">
+          <div className="max-w-sm text-center space-y-2">
+            <h2 className="font-display text-lg font-semibold text-slate-100">ActionRig Studio stopped</h2>
+            <p className="text-xs leading-relaxed text-slate-400">
+              Both the local GPU bridge and app server have shut down cleanly. You can close this browser tab now.
+            </p>
+          </div>
+        </div>
+      )}
+
       {/* Full-Viewport Unobstructed 3D Stage */}
       <StageViewport
         activeTake={activeTake}
@@ -1472,6 +1524,19 @@ export default function App() {
                     ? 'Browser · Full'
                     : 'Browser · Heavy'}
             </span>
+            {(isLocalHttp || cudaStatus.connected) && (
+              <>
+                <span aria-hidden="true">·</span>
+                <LocalBridgeMenu
+                  cudaStatus={cudaStatus}
+                  endpoint={solverSettings.cudaEndpoint}
+                  isLocalHttp={isLocalHttp}
+                  isWaitingOnStartup={bridgeWaiting}
+                  onReconnect={handleTestCudaBridge}
+                  onShutdownStudio={handleShutdownStudio}
+                />
+              </>
+            )}
           </div>
         </div>
 
