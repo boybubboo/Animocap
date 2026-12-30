@@ -9,10 +9,13 @@ compiles diso & gsplat for the detected GPU architecture, and verifies imports.
 from __future__ import annotations
 
 import os
+import queue
 import re
 import shutil
 import subprocess
 import sys
+import threading
+import time
 import traceback
 from pathlib import Path
 
@@ -31,7 +34,42 @@ def log_print(msg: str = "") -> None:
         _log_fp.flush()
 
 
-def run_stream(cmd: list[str] | str, *, env: dict[str, str] | None = None, cwd: Path | None = None, shell: bool = False) -> int:
+def _disable_windows_quickedit() -> None:
+    """Disable Windows Console QuickEdit Mode so clicking inside the CMD window never freezes the build."""
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.GetStdHandle(-10)  # STD_INPUT_HANDLE
+        mode = ctypes.c_uint32()
+        if kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+            enable_quick_edit = 0x0040
+            enable_extended_flags = 0x0080
+            new_mode = (mode.value & ~enable_quick_edit) | enable_extended_flags
+            kernel32.SetConsoleMode(handle, new_mode)
+    except Exception:
+        pass
+
+
+def _count_obj_files(build_dir: Path | None) -> int:
+    if build_dir is None or not build_dir.exists():
+        return 0
+    try:
+        return sum(1 for _ in build_dir.rglob("*.obj"))
+    except OSError:
+        return 0
+
+
+def run_stream(
+    cmd: list[str] | str,
+    *,
+    env: dict[str, str] | None = None,
+    cwd: Path | None = None,
+    shell: bool = False,
+    heartbeat_obj_dir: Path | None = None,
+) -> int:
     shown = cmd if isinstance(cmd, str) else " ".join(cmd)
     if _log_fp is not None:
         _log_fp.write(f"\n>>> {shown}\n")
@@ -48,12 +86,56 @@ def run_stream(cmd: list[str] | str, *, env: dict[str, str] | None = None, cwd: 
         errors="replace",
     )
     assert proc.stdout is not None
-    for line in proc.stdout:
-        clean = line.rstrip("\r\n")
+    lines_q: queue.Queue[str | None] = queue.Queue()
+
+    def _reader() -> None:
+        try:
+            for raw in proc.stdout:  # type: ignore[union-attr]
+                lines_q.put(raw)
+        finally:
+            lines_q.put(None)
+
+    t = threading.Thread(target=_reader, daemon=True)
+    t.start()
+
+    start_ts = time.monotonic()
+    last_out_ts = start_ts
+    exit_seen_ts: float | None = None
+    eof = False
+
+    while not eof:
+        try:
+            item = lines_q.get(timeout=1.0)
+        except queue.Empty:
+            now = time.monotonic()
+            if proc.poll() is not None:
+                if exit_seen_ts is None:
+                    exit_seen_ts = now
+                elif now - exit_seen_ts >= 3.0:
+                    # Avoid hanging forever if an orphaned child process holds the pipe open
+                    break
+            elif heartbeat_obj_dir is not None and now - last_out_ts >= 25.0:
+                elapsed = int(now - start_ts)
+                mins, secs = divmod(elapsed, 60)
+                obj_count = _count_obj_files(heartbeat_obj_dir)
+                msg = f"  ... still compiling ({obj_count} .obj files built, {mins}m {secs:02d}s elapsed)"
+                print(msg, flush=True)
+                if _log_fp is not None:
+                    _log_fp.write(msg + "\n")
+                    _log_fp.flush()
+                last_out_ts = now
+            continue
+
+        if item is None:
+            eof = True
+            break
+        last_out_ts = time.monotonic()
+        clean = item.rstrip("\r\n")
         print(clean, flush=True)
         if _log_fp is not None:
             _log_fp.write(clean + "\n")
             _log_fp.flush()
+
     return proc.wait()
 
 
@@ -467,6 +549,7 @@ def load_vcvars_env(vcvars: Path, vcvars_ver: str | None = None) -> dict[str, st
 
 def main() -> int:
     global _log_fp
+    _disable_windows_quickedit()
     _log_fp = LOG_PATH.open("w", encoding="utf-8", errors="replace")
 
     log_print("=" * 64)
@@ -654,10 +737,12 @@ def main() -> int:
     else:
         run_stream([sys.executable, "-m", "pip", "install", "--quiet", "jaxtyping", "rich", "numpy", "ninja", "nvtx"], env=env)
 
-        installed_gsplat = _try_install_gsplat_wheel(torch.__version__, cuda_mm, env)
+        gsplat_dir = REPOS_DIR / "gsplat"
+        installed_gsplat = False
+        if not gsplat_dir.exists():
+            installed_gsplat = _try_install_gsplat_wheel(torch.__version__, cuda_mm, env)
         if not installed_gsplat:
-            log_print("  - Building gsplat with C++20 patch (usually 3-8 minutes; streams live)...")
-            gsplat_dir = REPOS_DIR / "gsplat"
+            log_print("  - Building gsplat with C++20 + CUDA 12.6 patches (live progress)...")
             if not gsplat_dir.exists():
                 rc = run_stream(["git", "clone", "--recursive", "--depth", "1", "https://github.com/nerfstudio-project/gsplat.git", str(gsplat_dir)], env=env)
                 if rc != 0:
@@ -682,13 +767,23 @@ def main() -> int:
                     if stale.exists():
                         shutil.rmtree(stale, ignore_errors=True)
 
-            env["MAX_JOBS"] = "2"
+            build_dir = gsplat_dir / "build"
+            existing_objs = _count_obj_files(build_dir)
+            if existing_objs > 0:
+                log_print(f"  [OK] Resuming build ({existing_objs} .obj files already compiled).")
+
+            env["MAX_JOBS"] = "1"
             env["BUILD_NO_CUDA"] = "0"
             env["NVCC_FLAGS"] = "--std=c++20"
             env["FORCE_CUDA"] = "1"
 
-            # Run setup.py build_ext directly so nvcc/cl output streams unbuffered (no pip "No available output.")
-            rc = run_stream([sys.executable, "setup.py", "build_ext", "--inplace"], env=env, cwd=gsplat_dir)
+            # Run setup.py build_ext directly with heartbeat so progress always stays visible
+            rc = run_stream(
+                [sys.executable, "setup.py", "build_ext", "--inplace"],
+                env=env,
+                cwd=gsplat_dir,
+                heartbeat_obj_dir=build_dir,
+            )
             if rc != 0:
                 print_recent_compiler_errors("Building gsplat")
                 log_print("[ERROR] Building gsplat failed. Full details are in setup_actionmesh4d.log.")
