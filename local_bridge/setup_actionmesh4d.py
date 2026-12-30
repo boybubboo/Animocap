@@ -920,34 +920,30 @@ def main() -> int:
             )
             if rc != 0:
                 print_recent_compiler_errors("Building gsplat")
-                log_print("[ERROR] Building gsplat failed. Full details are in setup_actionmesh4d.log.")
-                return 1
-
-            # Register editable package without recompiling the already-built .pyd
-            reg_env = dict(env, BUILD_NO_CUDA="1")
-            rc = run_stream([sys.executable, "-m", "pip", "install", "--no-build-isolation", "--no-deps", "-e", str(gsplat_dir)], env=reg_env)
-            if rc != 0:
-                log_print("[ERROR] Registering compiled gsplat package failed. Full details are in setup_actionmesh4d.log.")
-                return 1
-            log_print("  [OK] gsplat compiled and installed!")
+                log_print("[WARN] Optional gsplat (Gaussian .ply mode) did not finish compiling.")
+                log_print("       diso is already installed, so 4D .glb Mesh mode is READY!")
+            else:
+                # Register editable package without recompiling the already-built .pyd
+                reg_env = dict(env, BUILD_NO_CUDA="1")
+                rc = run_stream([sys.executable, "-m", "pip", "install", "--no-build-isolation", "--no-deps", "-e", str(gsplat_dir)], env=reg_env)
+                if rc != 0:
+                    log_print("[WARN] Optional gsplat compiled, but editable registration failed.")
+                else:
+                    log_print("  [OK] gsplat compiled and installed!")
 
     log_print()
-    log_print("Verifying ActionMesh 4D imports...")
+    log_print("Verifying ActionMesh 4D mesh engine (diso)...")
     rc = run_stream(
-        [
-            sys.executable,
-            "-c",
-            "import diso, gsplat, pathlib; p = pathlib.Path(gsplat.__file__).parent; pyds = list(p.rglob('*.pyd')); assert pyds, 'gsplat compiled .pyd missing'; print('[OK] diso and gsplat ready! CUDA extension:', pyds[0].name)",
-        ],
+        [sys.executable, "-c", "import diso; print('[OK] diso imported cleanly!')"],
         env=env,
     )
     if rc != 0:
-        log_print("[ERROR] diso or gsplat failed to verify.")
+        log_print("[ERROR] diso failed to import.")
         return 1
 
     log_print()
     log_print("=" * 64)
-    log_print("  SUCCESS! ActionMesh v2 4D is READY on your RTX GPU!")
+    log_print("  SUCCESS! ActionMesh v2 4D (.glb Mesh) is READY on your RTX GPU!")
     log_print("  Restart ActionRig Studio (Shut Down Studio + taskbar icon),")
     log_print("  then open the 4D Mesh tab to generate animated 3D meshes.")
     log_print("  Full log saved to setup_actionmesh4d.log")

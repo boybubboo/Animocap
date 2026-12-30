@@ -194,7 +194,9 @@ def get_bridge_diagnostics() -> dict:
     git_ok = shutil.which("git") is not None
     gnm_pkg = _has_module("gnm.prediction") or _has_module("gnm")
     am_repo = _actionmesh_script_path().exists()
-    am_ops = _has_module("diso") and _has_module("gsplat")
+    diso_ok = _has_module("diso")
+    gsplat_ok = _has_module("gsplat")
+    am_ops = diso_ok
 
     gnm_dir = MODELS_DIR / "google_gnm_v4"
     gmr_dir = MODELS_DIR / "google_gmr_v4"
@@ -215,15 +217,19 @@ def get_bridge_diagnostics() -> dict:
         gnm_reason = "google/GNM installed · click Download to cache v4 weights"
 
     if am_repo and am_ops and am_weights:
-        am_reason = "ActionMeshV2 repo, CUDA ops & weights ready"
+        am_reason = (
+            "ActionMeshV2 repo, CUDA ops & weights ready"
+            if gsplat_ok
+            else "ActionMeshV2 ready for 4D .glb meshes (gsplat optional)"
+        )
     elif not git_ok:
-        am_reason = "Needs Git installed + CUDA C++ Build Tools (diso/gsplat)"
+        am_reason = "Needs Git installed + CUDA C++ Build Tools (diso)"
     elif not am_repo:
         am_reason = "ActionMeshV2 repo not cloned yet"
     elif not am_ops:
-        am_reason = "Run Setup_ActionMesh4D.bat once to compile diso & gsplat"
+        am_reason = "Run Setup_ActionMesh4D.bat once to compile diso"
     else:
-        am_reason = "Repo & CUDA ops ready · click Download to cache weights"
+        am_reason = "Repo & diso ready · click Download to cache weights"
 
     hf_token_file = Path.home() / ".cache" / "huggingface" / "token"
     hf_auth = bool(os.environ.get("HF_TOKEN") or hf_token_file.exists())
@@ -235,6 +241,7 @@ def get_bridge_diagnostics() -> dict:
         "gnm_pkg_installed": gnm_pkg,
         "actionmesh_repo_present": am_repo,
         "actionmesh_cuda_ops": am_ops,
+        "gsplat_installed": gsplat_ok,
         "gnm_weights_cached": gnm_weights,
         "actionmesh_weights_cached": am_weights,
         "gnm_reason": gnm_reason,
@@ -243,7 +250,7 @@ def get_bridge_diagnostics() -> dict:
 
 
 def load_actionmesh_v2():
-    """Real ActionMeshV2 runs via inference/video_to_4d.py (requires diso + gsplat + weights)."""
+    """Real ActionMeshV2 runs via inference/video_to_4d.py (requires diso + weights; gsplat only for Gaussians)."""
     return None
 
 
@@ -928,6 +935,8 @@ async def generate_actionmesh_4d(
             str(script_path),
             "--input",
             str(tmp_video),
+            "--representation",
+            "mesh",
             "--output",
             str(out_dir / "result"),
         ]

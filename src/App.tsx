@@ -1192,7 +1192,7 @@ export default function App() {
         if (alreadyCached) {
           const extra =
             modelId === 'meta-actionmesh-v2' && !cudaStatus.diagnostics?.actionMeshCudaOps
-              ? ` ${cudaStatus.diagnostics?.actionMeshReason || 'Install CUDA C++ Build Tools to compile diso & gsplat.'}`
+              ? ` ${cudaStatus.diagnostics?.actionMeshReason || 'Install CUDA C++ Build Tools to compile diso.'}`
               : '';
           showNotice('info', `${label} weights are already cached locally — no re-download needed.${extra}`);
           return;
