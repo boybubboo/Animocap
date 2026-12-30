@@ -469,6 +469,139 @@ def _patch_gsplat_cuda_ceil_div(gsplat_dir: Path) -> None:
         log_print("  [OK] CUDA 12.6 / MSVC C++20 compat patches already applied.")
 
 
+_MSVC_BUILTINS_HEADER = """#pragma once
+// ActionRig Studio: GCC bit-builtin helpers for Windows MSVC host compilation.
+#ifdef _MSC_VER
+#include <intrin.h>
+#endif
+
+#ifndef ACTIONRIG_MSVC_BIT_BUILTINS
+#define ACTIONRIG_MSVC_BIT_BUILTINS
+__host__ __device__ inline int actionrig_clzll(unsigned long long x) noexcept {
+#ifdef __CUDA_ARCH__
+    return __clzll(static_cast<long long>(x));
+#elif defined(_MSC_VER)
+    unsigned long idx = 0;
+    return _BitScanReverse64(&idx, x) ? static_cast<int>(63 - idx) : 64;
+#else
+    return x ? __builtin_clzll(x) : 64;
+#endif
+}
+__host__ __device__ inline int actionrig_clz(unsigned int x) noexcept {
+#ifdef __CUDA_ARCH__
+    return __clz(static_cast<int>(x));
+#elif defined(_MSC_VER)
+    unsigned long idx = 0;
+    return _BitScanReverse(&idx, x) ? static_cast<int>(31 - idx) : 32;
+#else
+    return x ? __builtin_clz(x) : 32;
+#endif
+}
+__host__ __device__ inline int actionrig_ctzll(unsigned long long x) noexcept {
+#ifdef __CUDA_ARCH__
+    return x ? (__ffsll(static_cast<long long>(x)) - 1) : 64;
+#elif defined(_MSC_VER)
+    unsigned long idx = 0;
+    return _BitScanForward64(&idx, x) ? static_cast<int>(idx) : 64;
+#else
+    return x ? __builtin_ctzll(x) : 64;
+#endif
+}
+__host__ __device__ inline int actionrig_ctz(unsigned int x) noexcept {
+#ifdef __CUDA_ARCH__
+    return x ? (__ffs(static_cast<int>(x)) - 1) : 32;
+#elif defined(_MSC_VER)
+    unsigned long idx = 0;
+    return _BitScanForward(&idx, x) ? static_cast<int>(idx) : 32;
+#else
+    return x ? __builtin_ctz(x) : 32;
+#endif
+}
+__host__ __device__ inline int actionrig_popcountll(unsigned long long x) noexcept {
+#ifdef __CUDA_ARCH__
+    return __popcll(x);
+#elif defined(_MSC_VER)
+    return static_cast<int>(__popcnt64(x));
+#else
+    return __builtin_popcountll(x);
+#endif
+}
+__host__ __device__ inline int actionrig_popcount(unsigned int x) noexcept {
+#ifdef __CUDA_ARCH__
+    return __popc(x);
+#elif defined(_MSC_VER)
+    return static_cast<int>(__popcnt(x));
+#else
+    return __builtin_popcount(x);
+#endif
+}
+#endif
+"""
+
+_BUILTIN_RE = re.compile(r"\b__builtin_(clzll|clz|ctzll|ctz|popcountll|popcount)(\s*\()")
+
+
+def _patch_gsplat_msvc_builtins(gsplat_dir: Path) -> None:
+    """Replace GCC __builtin_* bit intrinsics with MSVC/CUDA-safe helpers in a separate header."""
+    inc_dir = gsplat_dir / "gsplat" / "cuda" / "include"
+    csrc_dir = gsplat_dir / "gsplat" / "cuda" / "csrc"
+    if not inc_dir.exists() or not csrc_dir.exists():
+        return
+
+    builtins_header = inc_dir / "actionrig_msvc_builtins.h"
+    if not builtins_header.exists() or builtins_header.read_text(encoding="utf-8", errors="replace") != _MSVC_BUILTINS_HEADER:
+        builtins_header.write_text(_MSVC_BUILTINS_HEADER, encoding="utf-8")
+
+    include_line = '#include "actionrig_msvc_builtins.h"\n'
+    patched: list[str] = []
+    for ext in ("*.cu", "*.cuh", "*.h", "*.cpp"):
+        for root in (csrc_dir, inc_dir):
+            for path in root.rglob(ext):
+                if path.name.startswith("actionrig_") or "third_party" in path.parts:
+                    continue
+                try:
+                    txt = path.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    continue
+                if "__builtin_" not in txt:
+                    continue
+
+                lines = txt.splitlines(keepends=True)
+                changed = False
+                new_lines: list[str] = []
+                for line in lines:
+                    stripped = line.lstrip()
+                    if stripped.startswith("//") or stripped.startswith("#"):
+                        new_lines.append(line)
+                        continue
+                    replaced = _BUILTIN_RE.sub(lambda m: f"actionrig_{m.group(1)}{m.group(2)}", line)
+                    if replaced != line:
+                        changed = True
+                    new_lines.append(replaced)
+
+                if changed and "actionrig_msvc_builtins.h" not in txt:
+                    insert_idx = 0
+                    for idx, line in enumerate(new_lines):
+                        stripped = line.lstrip()
+                        if stripped.startswith("#include"):
+                            insert_idx = idx
+                            break
+                        if stripped.startswith("#pragma once"):
+                            insert_idx = idx + 1
+                    new_lines.insert(insert_idx, include_line)
+
+                new_txt = "".join(new_lines)
+                if new_txt != txt:
+                    path.write_text(new_txt, encoding="utf-8")
+                    patched.append(str(path.relative_to(gsplat_dir)))
+
+    if patched:
+        log_print(f"  [OK] Patched MSVC-safe bit builtins in: {', '.join(patched)}")
+    else:
+        log_print("  [OK] MSVC bit-builtin patches already applied.")
+
+
+
 def find_cuda_bin(preferred_mm: str) -> Path | None:
     pf = os.environ.get("ProgramFiles", r"C:\Program Files")
     cuda_root = Path(pf) / "NVIDIA GPU Computing Toolkit" / "CUDA"
@@ -760,6 +893,7 @@ def main() -> int:
 
             cpp20_changed = _patch_gsplat_for_windows_cpp20(gsplat_dir)
             _patch_gsplat_cuda_ceil_div(gsplat_dir)
+            _patch_gsplat_msvc_builtins(gsplat_dir)
 
             # Clear stale build artifacts only if C++ standard flags changed
             if cpp20_changed:
