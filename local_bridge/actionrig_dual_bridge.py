@@ -930,8 +930,7 @@ async def generate_actionmesh_4d(
     tmp_video = out_dir / "input.mp4"
     try:
         tmp_video.write_bytes(await video.read())
-        cmd = [
-            sys.executable,
+        args = [
             str(script_path),
             "--input",
             str(tmp_video),
@@ -941,8 +940,48 @@ async def generate_actionmesh_4d(
             str(out_dir / "result"),
         ]
         if low_vram.lower() == "true":
-            cmd.append("--low_vram")
-        proc = subprocess.run(cmd, cwd=str(script_path.parent.parent), capture_output=True, text=True)
+            args.append("--low_vram")
+
+        # Wrap execution on Windows so huggingface_hub does not crash with WinError 1314
+        # when creating cache symlinks without Developer Mode / Administrator privileges.
+        runner_py = out_dir / "_run_actionmesh.py"
+        runner_py.write_text(
+            "\n".join([
+                "import os, runpy, shutil, sys",
+                "os.environ.setdefault('HF_HUB_DISABLE_SYMLINKS_WARNING', '1')",
+                "_orig_symlink = os.symlink",
+                "def _safe_symlink(src, dst, target_is_directory=False, *, dir_fd=None):",
+                "    try:",
+                "        return _orig_symlink(src, dst, target_is_directory=target_is_directory, dir_fd=dir_fd)",
+                "    except OSError:",
+                "        if os.path.islink(dst) or os.path.isfile(dst):",
+                "            os.unlink(dst)",
+                "        elif os.path.isdir(dst):",
+                "            shutil.rmtree(dst)",
+                "        real_src = src if os.path.isabs(src) else os.path.normpath(os.path.join(os.path.dirname(dst), src))",
+                "        os.makedirs(os.path.dirname(dst), exist_ok=True)",
+                "        if os.path.isdir(real_src):",
+                "            shutil.copytree(real_src, dst)",
+                "        else:",
+                "            try:",
+                "                os.link(real_src, dst)",
+                "            except OSError:",
+                "                shutil.copy2(real_src, dst)",
+                "if os.name == 'nt':",
+                "    os.symlink = _safe_symlink",
+                "script = sys.argv[1]",
+                "sys.argv = sys.argv[1:]",
+                "for p in (os.path.dirname(script), os.getcwd()):",
+                "    if p and p not in sys.path:",
+                "        sys.path.insert(0, p)",
+                "runpy.run_path(script, run_name='__main__')",
+            ]),
+            encoding="utf-8",
+        )
+        cmd = [sys.executable, str(runner_py), *args]
+        proc_env = os.environ.copy()
+        proc_env["HF_HUB_DISABLE_SYMLINKS_WARNING"] = "1"
+        proc = subprocess.run(cmd, cwd=str(script_path.parent.parent), env=proc_env, capture_output=True, text=True)
         if proc.returncode != 0:
             err_tail = (proc.stderr or proc.stdout or "ActionMeshV2 inference failed.")[-500:]
             return Response(
